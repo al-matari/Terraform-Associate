@@ -20,6 +20,12 @@
 
 * HashiCorp’s position: state is required. Removing it would move enormous complexity somewhere else, not remove it.
 
+```bash
+terraform state list
+terraform state show aws_instance.web
+
+```
+
 > **ON THE EXAM:** These four are the documented list, and questions are often built directly from them. Learn them as a set.
 
 ## 2. Mapping: Why Not Just Use Tags?
@@ -33,6 +39,19 @@
 * Each remote object must bind to **exactly one** resource instance. Terraform guarantees this when it creates the object.
 
 * Import the same object twice and the mapping is ambiguous. Terraform may then act unexpectedly against it.
+
+```hcl
+resource "aws_subnet" "private_a" {
+  vpc_id     = aws_vpc.main.id
+  cidr_block = "10.0.1.0/24"
+}
+
+```
+
+```bash
+terraform import aws_subnet.private_a subnet-0123456789abcdef0
+
+```
 
 > **ON THE EXAM:** The one-to-one rule is why importing carefully matters. Creation is safe by construction; import is your responsibility.
 
@@ -48,6 +67,23 @@
 
 * So state retains the most recent set of dependencies. It also records which provider configuration was last used.
 
+```hcl
+# Suppose aws_instance.app_server references aws_subnet.private_a.id
+# Even after removing both blocks from .tf files, state still tracks
+# that aws_instance.app_server depended on aws_subnet.private_a
+resource "aws_instance" "app_server" {
+  ami           = "ami-0c55b159cbfafe1f0"
+  instance_type = "t3.micro"
+  subnet_id     = aws_subnet.private_a.id
+}
+
+```
+
+```bash
+terraform graph | dot -Tsvg > graph.svg
+
+```
+
 > **ON THE EXAM:** Dependency metadata exists for deletion. Once the configuration is gone, state is the only place that ordering survives.
 
 ## 4. Performance: The Attribute Cache
@@ -62,6 +98,12 @@
 
 * `-refresh=false` skips the query and plans from the cache. Faster, and the plan may be based on stale data.
 
+```bash
+terraform plan -refresh=false
+terraform apply -refresh=false
+
+```
+
 > **ON THE EXAM:** Refreshing is the default because correctness beats speed. Turning it off is a deliberate trade, not an optimisation.
 
 ## 5. Three Things Called Refresh
@@ -73,6 +115,14 @@
 | **`plan -refresh-only`** | Compares state against reality only. Proposes no infrastructure changes | 
 | **`apply -refresh-only`** | Writes those findings into state, after you approve them | 
 | **`terraform refresh`** | Deprecated since 0.15.4. Updates state with no preview and no prompt | 
+
+```bash
+terraform plan
+terraform plan -refresh=false
+terraform plan -refresh-only
+terraform apply -refresh-only
+
+```
 
 > **ON THE EXAM:** `refresh=false` skips reality. `refresh-only` looks at reality and nothing else. Opposite meanings, one shared word.
 
@@ -88,6 +138,23 @@
 
 * Backends, locking and migration are Module 16. Here, only the reason they exist.
 
+```hcl
+terraform {
+  backend "s3" {
+    bucket       = "coriander-tfstate-prod"
+    key          = "network/terraform.tfstate"
+    region       = "eu-central-1"
+    use_lockfile = true
+  }
+}
+
+```
+
+```bash
+terraform apply -lock=true
+
+```
+
 > **ON THE EXAM:** Two people applying against separate local state files will each destroy what the other created. Sharing state is not optional for a team.
 
 ## 7. How a Plan Is Computed
@@ -100,6 +167,12 @@
 
 4. **04. Plan:** The difference, expressed as creates, updates, replacements and destroys.
 
+```bash
+terraform plan -out=tfplan
+terraform show tfplan
+
+```
+
 > **ON THE EXAM:** A plan is a **three-way comparison**, not a two-way one. Most confusing plan output comes from forgetting the middle input.
 
 ## 8. Desired State or Current State?
@@ -111,6 +184,19 @@
 | Version-controlled and reviewed | Records identities and attributes | 
 | Describes the end result | Describes what exists now | 
 | Changing it changes nothing on its own | Changing it changes nothing either | 
+
+```hcl
+# Desired state in HCL
+resource "aws_s3_bucket" "assets" {
+  bucket = "coriander-public-assets"
+}
+
+```
+
+```bash
+terraform show
+
+```
 
 * **The Tiebreaker:** Neither file touches infrastructure. Only `apply` does. Editing state to ‘fix’ something changes what Terraform believes, not what is true.
 
@@ -126,6 +212,23 @@
 
 * Read it with `terraform show` or the `state` commands, which give you a supported interface.
 
+```json
+{
+  "version": 4,
+  "terraform_version": "1.12.0",
+  "serial": 7,
+  "lineage": "9c8b7a6f-5e4d-3c2b-1a0f-fedcba987654",
+  "outputs": {},
+  "resources": []
+}
+
+```
+
+```bash
+terraform show -json | jq '.values.root_module.resources'
+
+```
+
 > **ON THE EXAM:** That it is JSON does not make it a file you may edit. `serial` and `lineage` exist so Terraform can detect a state that has been swapped or rolled back.
 
 ## 10. State Holds Your Secrets in Plain Text
@@ -140,6 +243,29 @@
 
 * Ephemeral values and write-only arguments keep specific secrets out of state entirely (Module 13).
 
+```hcl
+variable "db_admin_password" {
+  type      = string
+  sensitive = true
+}
+
+resource "aws_db_instance" "app_db" {
+  engine           = "postgres"
+  instance_class   = "db.t3.micro"
+  username         = "admin"
+  password         = var.db_admin_password
+  skip_final_snapshot = true
+}
+
+```
+
+```bash
+# Never commit state files to Git
+git status
+cat .gitignore
+
+```
+
 > **ON THE EXAM:** `sensitive` controls what is printed. It has never controlled what is stored. That gap is the single most common misconception about state.
 
 ## 11. When State Is Lost
@@ -153,6 +279,13 @@
   * Real protection is a versioned remote backend.
 
 * Last resort: import every resource back. Slow and manual (Module 19).
+
+```bash
+# Inspecting local state and backup files after an issue
+ls -la terraform.tfstate*
+terraform plan
+
+```
 
 > **ON THE EXAM:** Losing state does not destroy anything. It destroys Terraform’s knowledge, which is worse, because the next apply looks reasonable.
 

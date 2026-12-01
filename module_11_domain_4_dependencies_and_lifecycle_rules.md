@@ -20,6 +20,18 @@
 
 * Everything else in this module exists for cases references cannot express.
 
+```hcl
+resource "aws_vpc" "core" {
+  cidr_block = "10.10.0.0/16"
+}
+
+# Implicit dependency created via aws_vpc.core.id reference
+resource "aws_subnet" "app" {
+  vpc_id     = aws_vpc.core.id
+  cidr_block = "10.10.1.0/24"
+}
+```
+
 > **ON THE EXAM:** Reach for `depends_on` only after establishing that no reference can express the relationship. That is the order of operations.
 
 ## 2. `depends_on`
@@ -34,6 +46,22 @@
 
 * It does not force replacement. A changed dependency is ordered before, not propagated into.
 
+```hcl
+resource "aws_iam_role_policy" "app_policy" {
+  name   = "app-policy"
+  role   = aws_iam_role.app_role.id
+  policy = data.aws_iam_policy_document.app_permissions.json
+}
+
+resource "aws_instance" "app_server" {
+  ami           = "ami-0c55b159cbfafe1f0"
+  instance_type = "t3.micro"
+
+  # Ensures the policy attachment exists before the instance boots, even with no attribute reference
+  depends_on = [aws_iam_role_policy.app_policy]
+}
+```
+
 > **ON THE EXAM:** `depends_on` adds an edge to the graph. It never passes a value, and it never causes the dependent resource to change.
 
 ## 3. Implicit or Explicit?
@@ -45,6 +73,10 @@
 | Narrow and accurate | Coarse: the whole object, not an attribute | 
 | Self-documenting in the code | Needs a comment explaining why | 
 | Keeps plan output informative | Can make downstream values unknown | 
+
+```bash
+terraform graph
+```
 
 * **The Tiebreaker:** On a data source, `depends_on` with a changing dependency defers the read to apply. Module 7 showed what that costs.
 
@@ -60,6 +92,17 @@
 
 * Rules can be combined, and combinations interact in ways worth knowing.
 
+```hcl
+resource "aws_instance" "web" {
+  ami           = "ami-0c55b159cbfafe1f0"
+  instance_type = "t3.micro"
+
+  lifecycle {
+    create_before_destroy = true
+  }
+}
+```
+
 > **ON THE EXAM:** The `lifecycle` block changes Terraform's behaviour, not the resource’s configuration. Nothing in it reaches the provider API.
 
 ## 5. Literal Values Only
@@ -73,6 +116,19 @@
 * Third appearance of one principle: what the engine needs early cannot come from what runs late.
 
 * The others: plan-time keys, and dynamic blocks not generating meta-arguments.
+
+```hcl
+# Valid: literal boolean inside lifecycle
+resource "aws_s3_bucket" "audit" {
+  bucket = "coriander-audit-logs"
+
+  lifecycle {
+    prevent_destroy = true
+  }
+}
+
+# Invalid: expressions/variables are not allowed for prevent_destroy or create_before_destroy
+```
 
 > **ON THE EXAM:** A module cannot offer ‘protect this resource’ as a variable. Callers who need that must write the `lifecycle` block themselves.
 
@@ -88,6 +144,18 @@
 
 * Destroy provisioners do not run when `create_before_destroy` is set.
 
+```hcl
+resource "aws_launch_template" "app" {
+  name_prefix   = "app-lt-"
+  image_id      = "ami-0c55b159cbfafe1f0"
+  instance_type = "t3.micro"
+
+  lifecycle {
+    create_before_destroy = true
+  }
+}
+```
+
 > **ON THE EXAM:** This is objective 4f by name. Expect it as the answer whenever a scenario says a replacement must not cause an outage.
 
 ## 7. Why It Is Opt-in: The Name Collision
@@ -101,6 +169,18 @@
 * Terraform cannot activate those features for you. You must know the constraints of the resource type.
 
 * Other constraints exist too: quotas, port bindings, and anything else that admits only one holder.
+
+```hcl
+# Using name_prefix avoids a name clash when create_before_destroy creates the replacement first
+resource "aws_security_group" "web_sg" {
+  name_prefix = "web-sg-"
+  vpc_id      = aws_vpc.core.id
+
+  lifecycle {
+    create_before_destroy = true
+  }
+}
+```
 
 > **ON THE EXAM:** `create_before_destroy` plus a fixed unique name is a failed apply, not a safer one. Check the resource type first.
 
@@ -116,6 +196,25 @@
 
 * So it can change replacement behaviour for things you did not name.
 
+```hcl
+resource "aws_kms_key" "data_key" {
+  description = "Encryption key"
+}
+
+# Enabling create_before_destroy here implicitly requires aws_kms_key.data_key
+# to also support create_before_destroy if replaced alongside this resource
+resource "aws_ebs_volume" "data_vol" {
+  availability_zone = "eu-central-1a"
+  size              = 50
+  encrypted         = true
+  kms_key_id        = aws_kms_key.data_key.arn
+
+  lifecycle {
+    create_before_destroy = true
+  }
+}
+```
+
 > **ON THE EXAM:** The propagation is not a courtesy. Without it the ordering would be impossible, which is why Terraform refuses to let you disable it.
 
 ## 9. `prevent_destroy`
@@ -129,6 +228,25 @@
 * `create_before_destroy` does not bypass it. That changes ordering, not whether a destroy happens.
 
 * It must be a literal `true`. It cannot be driven by a variable.
+
+```hcl
+resource "aws_db_instance" "ledger" {
+  engine              = "postgres"
+  instance_class      = "db.t3.small"
+  allocated_storage   = 20
+  username            = "admin"
+  password            = var.db_password
+  skip_final_snapshot = true
+
+  lifecycle {
+    prevent_destroy = true
+  }
+}
+```
+
+```bash
+terraform plan
+```
 
 > **ON THE EXAM:** Any plan containing a destroy of that resource fails, including a replacement forced by an unrelated attribute change.
 
@@ -144,6 +262,11 @@
 
 * Real protection lives in the provider: deletion flags, and permissions.
 
+```bash
+# Removing the resource from state stops Terraform managing it without destroying the object
+terraform state rm aws_db_instance.ledger
+```
+
 > **ON THE EXAM:** `prevent_destroy` guards against a careless change. It cannot guard against deleting the block, because the guard was in the block.
 
 ## 11. `ignore_changes`
@@ -157,6 +280,27 @@
 * Only attributes defined by the resource type. It cannot be applied to itself or to any other meta-argument.
 
 * Ignoring an attribute does not prevent replacement when a different argument still forces one.
+
+```hcl
+resource "aws_autoscaling_group" "app_asg" {
+  min_size         = 2
+  max_size         = 10
+  desired_capacity = 2
+
+  tags = {
+    Name        = "app-asg"
+    LastAutoscale = "initial"
+  }
+
+  lifecycle {
+    # External autoscaling policy manages desired_capacity and the LastAutoscale tag
+    ignore_changes = [
+      desired_capacity,
+      tags["LastAutoscale"],
+    ]
+  }
+}
+```
 
 > **ON THE EXAM:** This is the one lifecycle rule that hides information from you. Every use of it should carry a comment saying why.
 
@@ -172,6 +316,17 @@
 
 * Usually a mistake, and a durable one, because the plan will stay clean while reality drifts away.
 
+```hcl
+resource "aws_instance" "handover_box" {
+  ami           = "ami-0c55b159cbfafe1f0"
+  instance_type = "t3.micro"
+
+  lifecycle {
+    ignore_changes = all
+  }
+}
+```
+
 > **ON THE EXAM:** You keep the create and destroy stages and give up the update stage. That is a big trade to make in one word.
 
 ## 13. `replace_triggered_by`
@@ -186,6 +341,25 @@
 
 * Inside `count` or `for_each`, you can use `count.index` or `each.key` to reference the matching instance.
 
+```hcl
+resource "aws_s3_object" "bootstrap_bundle" {
+  bucket  = aws_s3_bucket.artifacts.bucket
+  key     = "bootstrap.sh"
+  content = file("${path.module}/bootstrap.sh")
+}
+
+resource "aws_instance" "app_node" {
+  ami           = "ami-0c55b159cbfafe1f0"
+  instance_type = "t3.micro"
+
+  lifecycle {
+    replace_triggered_by = [
+      aws_s3_object.bootstrap_bundle.id,
+    ]
+  }
+}
+```
+
 > **ON THE EXAM:** `depends_on` says ‘after’. `replace_triggered_by` says ‘again’. Those are different requests, and questions pair them.
 
 ## 14. Rule Combinations
@@ -197,6 +371,11 @@
 | **`ignore_changes` with a forced replacement** | Replacement still happens, if another argument forces it | 
 | **`ignore_changes` with `replace_triggered_by`** | The trigger still fires. Ignoring is not immunity | 
 | **`create_before_destroy` with destroy provisioners** | The destroy provisioners do not run at all | 
+
+```bash
+terraform plan
+terraform apply
+```
 
 > **ON THE EXAM:** These rules are not independent switches. Combinations appear in questions precisely because people assume they are.
 

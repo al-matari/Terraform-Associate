@@ -18,6 +18,15 @@
 | **`-/+`** | Replace. Destroyed, then recreated |
 | **`<=`** | Read. A data source will be read during apply, not at plan time |
 
+```hcl
+# Example plan action symbols in output:
+#   + aws_s3_bucket.logs        -> create
+#   - aws_security_group.old    -> destroy
+#   ~ aws_instance.web          -> update in-place
+#  -/+ aws_db_instance.primary  -> replace (destroy and recreate)
+#  <= data.aws_ami.latest       -> read during apply
+```
+
 > **ON THE EXAM:** The gap between `~` and `-/+` is the difference between a config change and an outage. Read that symbol before anything else.
 
 ## 2. Reading a Single Resource Block
@@ -31,6 +40,16 @@
 * A destroy may be annotated because it is not in configuration, meaning you deleted the block.
 
 * Changed values are shown as `old -> new`, so you can see exactly what moved.
+
+```hcl
+# Typical plan block excerpt showing replacement and unknown values:
+#   # aws_db_instance.primary must be replaced
+#   -/+ resource "aws_db_instance" "primary" {
+#         ~ engine_version = "15.4" -> "16.1" # forces replacement
+#         ~ id             = "db-abc123" -> (known after apply)
+#         ~ instance_class = "db.t3.small" -> "db.t3.medium"
+#       }
+```
 
 > **ON THE EXAM:** When a plan surprises you, find the line marked `forces replacement`. It names the single attribute responsible.
 
@@ -46,6 +65,13 @@
 
 * Reading the count first, then the drift note, then the blocks, is a habit worth forming.
 
+```bash
+terraform plan
+
+# Summary line format:
+# Plan: 1 to add, 2 to change, 0 to destroy.
+```
+
 > **ON THE EXAM:** A plan with zero changes and a long drift section is not a quiet plan. Somebody has been editing your infrastructure.
 
 ## 4. `terraform fmt`
@@ -60,6 +86,11 @@
 
 * Works well as a pre-commit hook, which is where HashiCorp suggests putting it.
 
+```bash
+terraform fmt
+terraform fmt -recursive
+```
+
 > **ON THE EXAM:** It is a formatter, not a linter. It never tells you your configuration is wrong, only that it is untidy.
 
 ## 5. `fmt` Options
@@ -71,6 +102,12 @@
 | **`-recursive`** | Process subdirectories too. Off by default |
 | **`-list=false`** | Suppress the list of filenames that were or would be changed |
 | **`-write=false`** | Do not overwrite files. Implied by `-check` |
+
+```bash
+terraform fmt -check -recursive
+terraform fmt -diff -check
+terraform fmt -list=false -write=false
+```
 
 > **ON THE EXAM:** `-check` plus `-recursive` is the pipeline combination. It fails the build rather than quietly rewriting the repository.
 
@@ -86,6 +123,11 @@
 
 * This is why a `fmt` check can start failing on a repository nobody has touched.
 
+```bash
+terraform version
+terraform fmt -recursive
+```
+
 > **ON THE EXAM:** A formatting check that fails after a CLI upgrade is expected behaviour, not a broken pipeline.
 
 ## 7. `terraform validate`
@@ -100,6 +142,11 @@
 
 * Primarily useful for reusable modules, and safe to run automatically on save or in CI.
 
+```bash
+terraform validate
+terraform validate -json
+```
+
 > **ON THE EXAM:** Validate answers ‘is this configuration coherent?’ It never answers ‘will this work against my cloud account?’.
 
 ## 8. `validate` or `plan`?
@@ -111,6 +158,14 @@
 | No credentials needed | Credentials required |
 | No state needed, no variables needed | Variable values required |
 | Fast, offline, safe on every save | Slower, and the only real answer |
+
+```bash
+# Fast offline check (no credentials or remote state)
+terraform validate
+
+# Live preview against state and provider APIs
+terraform plan
+```
 
 * **The Tiebreaker:** A green `validate` means the code is shaped correctly. It says nothing about whether the change is safe or will succeed.
 
@@ -126,6 +181,11 @@
 
 * `-json` gives machine-readable output for a pipeline to parse.
 
+```bash
+terraform init -backend=false
+terraform validate -json
+```
+
 > **ON THE EXAM:** Validate needs `init` but not a backend. That combination is exactly what a module's CI pipeline wants.
 
 ## 10. `terraform show`
@@ -139,6 +199,18 @@
 * `-json` produces machine-readable output, and is the supported way to build tooling.
 
 * Reading the raw state file yourself is not supported. The format is internal and may change.
+
+```bash
+# Inspect current state
+terraform show
+
+# Inspect a saved plan file
+terraform plan -out=tfplan
+terraform show tfplan
+
+# Machine-readable JSON output
+terraform show -json tfplan
+```
 
 > **ON THE EXAM:** `show` is the supported interface to state and to plan files. It is the answer whenever a question involves inspecting either.
 
@@ -154,6 +226,20 @@
 
 * Outputs marked `sensitive` are redacted in normal output. `-raw` and `-json` will still reveal them.
 
+```hcl
+output "lb_hostname" {
+  description = "Public DNS name of the load balancer"
+  value       = "app-lb-123456.eu-central-1.elb.amazonaws.com"
+}
+```
+
+```bash
+terraform output
+terraform output lb_hostname
+terraform output -raw lb_hostname
+terraform output -json
+```
+
 > **ON THE EXAM:** Outputs come from state, so a value cannot appear until it has been applied. `-raw` exists for scripts; `-json` for tooling.
 
 ## 12. `console`, `graph`, and `version`
@@ -167,6 +253,18 @@
 * `terraform version` prints the CLI version and the versions of installed providers.
 
 * It also tells you when a newer Terraform release is available.
+
+```bash
+# Evaluate expressions interactively (reads state and config)
+echo 'upper("hello")' | terraform console
+terraform console
+
+# Emit dependency graph in DOT format
+terraform graph
+
+# Check CLI and provider versions
+terraform version
+```
 
 > **ON THE EXAM:** `console` reads state, so it can evaluate expressions against real values rather than hypothetical ones.
 

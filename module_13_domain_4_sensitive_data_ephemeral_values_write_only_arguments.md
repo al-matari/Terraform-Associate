@@ -20,6 +20,22 @@
 
 * `sensitive = true` never changed any of this. It suppresses display, and nothing more.
 
+```hcl
+variable "db_password" {
+  type      = string
+  sensitive = true
+}
+
+output "db_password_out" {
+  value     = var.db_password
+  sensitive = true
+}
+```
+
+```bash
+terraform output -json db_password_out
+```
+
 > **ON THE EXAM:** Three modules made this point separately. It is one problem with one shape, and it has one root: the value was persisted.
 
 ## 2. The Mitigations That Came First
@@ -33,6 +49,25 @@
 * Supply secrets at run time, through environment variables or a secrets manager, rather than in files.
 
 * Rotate anything that has been exposed. Removing a value from a file does not un-expose it.
+
+```hcl
+terraform {
+  backend "s3" {
+    bucket       = "coriander-tfstate-vault"
+    key          = "prod/terraform.tfstate"
+    region       = "eu-central-1"
+    encrypt      = true
+    use_lockfile = true
+  }
+}
+```
+
+```bash
+export TF_VAR_db_password="runtime-secret-value"
+terraform plan -out=run.tfplan
+terraform apply run.tfplan
+rm -f run.tfplan
+```
 
 > **ON THE EXAM:** These remain correct and remain necessary. They reduce who can see the secret. They never stopped it being written down.
 
@@ -48,6 +83,14 @@
 
 * An **ephemeral resource** is the fix, and Vault ships them. Same source, no persistence.
 
+```hcl
+# Data source pattern: value fetched is persisted in state
+data "vault_kv_secret_v2" "db_creds" {
+  mount = "secret"
+  name  = "app/db"
+}
+```
+
 > **ON THE EXAM:** This is the trap in the traditional answer. Fetching from a secrets manager solves distribution. It never solved persistence.
 
 ## 4. Ephemerality
@@ -61,6 +104,12 @@
 * Extended in Terraform 1.11 so ephemeral values could reach ordinary managed resources.
 
 * The exam tests 1.12, so both halves are in scope.
+
+```hcl
+terraform {
+  required_version = ">= 1.11.0"
+}
+```
 
 > **ON THE EXAM:** Two releases, two halves. 1.10 created ephemeral values. 1.11 gave them somewhere useful to go.
 
@@ -76,6 +125,19 @@
 
 * So a token could authenticate a provider, and could not be passed to a normal resource argument.
 
+```hcl
+variable "short_lived_token" {
+  type      = string
+  ephemeral = true
+  sensitive = true
+}
+
+output "ephemeral_session_hint" {
+  value     = "token-used-in-run"
+  ephemeral = true
+}
+```
+
 > **ON THE EXAM:** `sensitive` and `ephemeral` are different arguments answering different questions. A value can be both.
 
 ## 6. Ephemeral Resources
@@ -89,6 +151,14 @@
 * They are nodes in the dependency graph, so anything depending on one is provisioned after it.
 
 * Examples: a generated random password, a fetched secret version, a short-lived token.
+
+```hcl
+ephemeral "random_password" "db_admin" {
+  length           = 24
+  special          = true
+  override_special = "!#$%&*()-_=+[]{}<>:?"
+}
+```
 
 > **ON THE EXAM:** Three resource modes now: managed resources create things, data sources read things, ephemeral resources borrow things.
 
@@ -104,6 +174,20 @@
 
 * A plan and an apply are separate phases, so the cycle happens twice across a normal workflow.
 
+```hcl
+ephemeral "vault_aws_access_credentials" "deployer" {
+  backend = "aws"
+  role    = "terraform-deploy"
+}
+
+provider "aws" {
+  region     = "eu-central-1"
+  access_key = ephemeral.vault_aws_access_credentials.deployer.access_key
+  secret_key = ephemeral.vault_aws_access_credentials.deployer.secret_key
+  token      = ephemeral.vault_aws_access_credentials.deployer.security_token
+}
+```
+
 > **ON THE EXAM:** The close step is the part that distinguishes this from just ‘not storing it’. The credential is actively given back.
 
 ## 8. Data Source or Ephemeral Resource?
@@ -115,6 +199,17 @@
 | Result stored in state | Nothing stored, ever | 
 | Other resources reference its attributes | Feeds providers and write-only arguments | 
 | Right for configuration you look up | Right for secrets and credentials | 
+
+```hcl
+# Data source: reads non-secret metadata persisted in state
+data "aws_caller_identity" "current" {}
+
+# Ephemeral resource: fetches secret without persisting to plan or state
+ephemeral "vault_kv_secret_v2" "app_secret" {
+  mount = "secret"
+  name  = "app/credentials"
+}
+```
 
 * **The Tiebreaker:** Both read from somewhere else. The difference is entirely about what happens afterwards.
 
@@ -130,6 +225,18 @@
 
 * Not usable with `set` attributes, `set` nested attributes or `set` nested blocks.
 
+```hcl
+resource "aws_db_instance" "primary" {
+  engine              = "postgres"
+  instance_class      = "db.t3.small"
+  allocated_storage   = 20
+  username            = "admin"
+  password_wo         = ephemeral.random_password.db_admin.result
+  password_wo_version = 1
+  skip_final_snapshot = true
+}
+```
+
 > **ON THE EXAM:** This is the bridge. Ephemeral values could not reach a managed resource until a write-only argument gave them a door.
 
 ## 10. The Version Argument, and Why It Exists
@@ -144,6 +251,18 @@
 
 * With several write-only arguments on one resource, keep their versions in sync so they update together.
 
+```hcl
+resource "aws_db_instance" "rotated" {
+  engine              = "postgres"
+  instance_class      = "db.t3.small"
+  allocated_storage   = 20
+  username            = "admin"
+  password_wo         = ephemeral.random_password.db_admin.result
+  password_wo_version = 2 # Increment from 1 to 2 to trigger password rotation
+  skip_final_snapshot = true
+}
+```
+
 > **ON THE EXAM:** Ephemeral resources run every time, so without the version a password would appear to change on every apply. The version is the brake.
 
 ## 11. The End-to-End Ephemeral Secret Pattern
@@ -155,6 +274,38 @@
 3. **03. Fetch:** Read it back with an ephemeral resource during apply.
 
 4. **04. Use:** Pass it to the database's write-only password argument.
+
+```hcl
+ephemeral "random_password" "generated" {
+  length  = 20
+  special = true
+}
+
+resource "aws_secretsmanager_secret" "db_pass" {
+  name = "coriander/prod/db-password"
+}
+
+resource "aws_secretsmanager_secret_version" "db_pass_v1" {
+  secret_id                = aws_secretsmanager_secret.db_pass.id
+  secret_string_wo         = ephemeral.random_password.generated.result
+  secret_string_wo_version = 1
+}
+
+ephemeral "aws_secretsmanager_secret_version" "fetched" {
+  secret_id  = aws_secretsmanager_secret.db_pass.id
+  version_id = aws_secretsmanager_secret_version.db_pass_v1.version_id
+}
+
+resource "aws_db_instance" "app" {
+  engine              = "postgres"
+  instance_class      = "db.t3.micro"
+  allocated_storage   = 20
+  username            = "app_user"
+  password_wo         = ephemeral.aws_secretsmanager_secret_version.fetched.secret_string
+  password_wo_version = 1
+  skip_final_snapshot = true
+}
+```
 
 > **ON THE EXAM:** The secret is generated, stored, retrieved and used without ever appearing in the plan file or state. That is the documented pattern.
 
@@ -170,6 +321,11 @@
 
 * You also need Terraform 1.11 or later for write-only, and 1.10 for ephemeral resources.
 
+```bash
+terraform version
+terraform init -upgrade
+```
+
 > **ON THE EXAM:** Two version constraints, on two different pieces of software. The Terraform version and the provider version must both be new enough.
 
 ## 13. Does This End Up in State?
@@ -182,6 +338,11 @@
 | **An output marked `sensitive`** | **Yes**, and redacted when printed | 
 | **An ephemeral resource’s value** | **No**, never | 
 | **A write-only argument's value** | **No**. But its version argument is stored | 
+
+```bash
+terraform state list
+terraform show
+```
 
 > **ON THE EXAM:** Five of these six were true before 1.10, and the last two are the whole of what changed.
 
@@ -196,6 +357,11 @@
 * It does not replace access control or encryption at rest. State still holds plenty worth protecting.
 
 * HashiCorp still advises treating state as sensitive data, after all of this.
+
+```bash
+terraform plan
+terraform apply
+```
 
 > **ON THE EXAM:** A secret in state is exposed the moment it is written. Nothing added later un-writes it, which is the same logic as a Git commit.
 

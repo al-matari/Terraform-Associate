@@ -20,6 +20,18 @@
 
 * Terraform selects the newest version that satisfies every constraint in the whole configuration, including child modules.
 
+```hcl
+terraform {
+  required_providers {
+    aws = {
+      source  = "hashicorp/aws"
+      version = "~> 5.40.0" # MAJOR.MINOR.PATCH constraint
+    }
+  }
+}
+
+```
+
 > **ON THE EXAM:** Constraints from the root module and every child module are combined. All of them must be satisfied by one selected version.
 
 ## 2. The Constraint Operators
@@ -32,6 +44,28 @@
 | `<= 1.9.0` | This version or older | 
 | `> 1.2.0, < 2.0.0` | A range. Combine with a comma; all conditions must hold | 
 | `~> 1.4.0` | Pessimistic. Allows the rightmost part to increase, nothing above it | 
+
+```hcl
+terraform {
+  required_providers {
+    example_exact = {
+      source  = "example/exact"
+      version = "1.4.0"
+    }
+
+    example_exclude = {
+      source  = "example/exclude"
+      version = "!= 1.4.0"
+    }
+
+    example_range = {
+      source  = "example/range"
+      version = ">= 1.2.0, < 2.0.0"
+    }
+  }
+}
+
+```
 
 > **ON THE EXAM:** Comma-separated constraints are combined with AND, never OR. Every one must be satisfied.
 
@@ -46,6 +80,25 @@
 * How many components you write changes the meaning entirely. This is the detail questions are built on.
 
 * It is not the same as greater than or equal to. There is always an implied ceiling.
+
+```hcl
+terraform {
+  required_providers {
+    # Three components: allows patch bumps only (>= 1.4.0, < 1.5.0)
+    patch_only = {
+      source  = "example/service"
+      version = "~> 1.4.0"
+    }
+
+    # Two components: allows minor and patch bumps (>= 1.4.0, < 2.0.0)
+    minor_allowed = {
+      source  = "example/other"
+      version = "~> 1.4"
+    }
+  }
+}
+
+```
 
 > **ON THE EXAM:** Count the components. Three components allow patch only; two components allow minor. Same operator, different answer.
 
@@ -72,6 +125,22 @@
 | Checked before anything else runs | Resolved during `terraform init` | 
 | Refuses to proceed on the wrong CLI | Selects which plugin version to download | 
 
+```hcl
+terraform {
+  # Constrains the Terraform CLI binary
+  required_version = ">= 1.10.0, < 2.0.0"
+
+  # Constrains provider plugins
+  required_providers {
+    random = {
+      source  = "hashicorp/random"
+      version = "~> 3.6"
+    }
+  }
+}
+
+```
+
 * **The Tiebreaker:** Both live in the `terraform` block and both take the same operators. They constrain completely different software.
 
 ## 6. Where to Be Strict, and Where Not to Be
@@ -85,6 +154,29 @@
 * A ceiling inside a shared module forces every consumer to upgrade the module before they can upgrade anything else.
 
 * Instead: state a minimum, document known incompatibilities, and let the root module decide the ceiling.
+
+```hcl
+# Root module: floor and ceiling
+terraform {
+  required_providers {
+    aws = {
+      source  = "hashicorp/aws"
+      version = ">= 5.30.0, ~> 5.40"
+    }
+  }
+}
+
+# Shared/reusable module: floor only, no ceiling
+terraform {
+  required_providers {
+    aws = {
+      source  = "hashicorp/aws"
+      version = ">= 5.30.0"
+    }
+  }
+}
+
+```
 
 > **ON THE EXAM:** The right constraint depends on where the code sits. Root modules protect themselves. Shared modules must not constrain their consumers.
 
@@ -100,6 +192,13 @@
 
 * Do not hand-edit it. Manual edits may be lost, and hashes must match.
 
+```bash
+terraform init
+git add .terraform.lock.hcl
+git commit -m "Record locked provider versions"
+
+```
+
 > **ON THE EXAM:** Contrast with Module 2: the `.terraform` directory is ignored, the `.terraform.lock.hcl` file is committed. Similar names, opposite treatment.
 
 ## 8. Inside a Lock File Entry
@@ -113,6 +212,18 @@
 | **`h1:` prefix** | The current hashing scheme, computed over the package contents | 
 | **`zh:` prefix** | The legacy zip hash. One per platform the provider was built for | 
 
+```hcl
+provider "registry.terraform.io/hashicorp/random" {
+  version     = "3.6.2"
+  constraints = "~> 3.6"
+  hashes = [
+    "h1:exampleContentHash1234567890abcdef==",
+    "zh:exampleZipHash0987654321fedcba==",
+  ]
+}
+
+```
+
 > **ON THE EXAM:** Both `version` and `constraints` are recorded, so you can see the decision and the rule that produced it side by side.
 
 ## 9. What Is Locked vs. What Is Not Locked
@@ -123,6 +234,15 @@
 | Checksums recorded and verified | Terraform picks newest matching the constraint | 
 | Same selection on every machine | Two machines can select differently | 
 | Changes only when you ask | Pin exactly if you need reproducibility | 
+
+```hcl
+# Module version is NOT recorded in .terraform.lock.hcl
+module "vpc" {
+  source  = "terraform-aws-modules/vpc/aws"
+  version = "5.8.1" # Pin exact version if you need reproducibility
+}
+
+```
 
 * **The Tiebreaker:** HashiCorp is explicit: the lock file tracks only provider dependencies. Many study guides state otherwise, and they are wrong.
 
@@ -138,6 +258,15 @@
 
 * That refusal is deliberate. Upgrading a provider is a decision, so Terraform makes you state it.
 
+```bash
+# Reuses locked provider versions that still fit constraints
+terraform init
+
+# Re-resolves providers within current constraints and updates the lock file
+terraform init -upgrade
+
+```
+
 > **ON THE EXAM:** Plain `init` is conservative by design. Upgrading within your constraints requires `-upgrade`, every time.
 
 ## 11. Mixed Platforms, and `terraform providers lock`
@@ -152,6 +281,14 @@
 
 * Pre-recorded checksums verify the mirror against what the publisher signed.
 
+```bash
+terraform providers lock \
+  -platform=linux_amd64 \
+  -platform=darwin_arm64 \
+  -platform=darwin_amd64
+
+```
+
 > **ON THE EXAM:** A checksum failure on a colleague's machine is usually a missing platform hash, not a corrupted provider.
 
 ## 12. When a Checksum Does Not Match
@@ -165,6 +302,15 @@
 * **Never resolve it by deleting the lock file.** That discards the evidence and re-records whatever you were just served.
 
 * `terraform providers lock` prints signing information, but cannot judge whether a publisher is trustworthy.
+
+```bash
+# Record missing platform hashes without deleting existing lock entries
+terraform providers lock -platform=linux_amd64
+
+# Inspect provider dependency and lock status
+terraform providers
+
+```
 
 > **ON THE EXAM:** Deleting the lock file makes the error disappear without answering the question the error was asking.
 

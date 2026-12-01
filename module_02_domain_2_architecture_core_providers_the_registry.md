@@ -20,6 +20,26 @@
 
 * A provider is not part of the Terraform binary and is not downloaded until you run `terraform init`.
 
+```hcl
+terraform {
+  # Constrains Terraform core itself
+  required_version = ">= 1.12.0"
+
+  # Constrains the separately versioned provider plugin
+  required_providers {
+    aws = {
+      source  = "hashicorp/aws"
+      version = "~> 5.90"
+    }
+  }
+}
+```
+
+```bash
+terraform version
+terraform init
+```
+
 > **ON THE EXAM:** Independent versioning is why `required_version` and `required_providers` are two separate settings. They constrain different things.
 
 ## 2. How Terraform Executes a Resource
@@ -33,6 +53,19 @@
 4. **04. Translate:** The provider turns create, read, update or delete into real API calls.
 
 5. **05. Return:** The provider reports back what exists, and core records it in state.
+
+```hcl
+# "aws" prefix maps to the "aws" provider plugin
+resource "aws_instance" "app_server" {
+  ami           = "ami-0c55b159cbfafe1f0"
+  instance_type = "t3.micro"
+}
+```
+
+```bash
+terraform plan
+terraform apply
+```
 
 > **ON THE EXAM:** The first word of a resource type is not decoration. It is how Terraform chooses which plugin handles that resource.
 
@@ -48,6 +81,20 @@
 
 * A provider does not hold state, plan changes, or order operations. Those are core’s job.
 
+```hcl
+# Data source (read) and resource (lifecycle) defined by the provider
+data "aws_caller_identity" "current" {}
+
+resource "aws_s3_bucket" "logs" {
+  bucket = "coriander-app-logs-${data.aws_caller_identity.current.account_id}"
+}
+```
+
+```bash
+terraform state list
+terraform state show aws_s3_bucket.logs
+```
+
 > **ON THE EXAM:** If a behaviour is platform-specific, it is the provider's. If it is about graphs, plans or state, it is core's.
 
 ## 4. The Three Registry Tiers
@@ -57,6 +104,30 @@
 | **Official** | HashiCorp. Published in the `hashicorp` namespace | 
 | **Partner** | A third party in HashiCorp’s Technology Partner Program, with a verified publisher | 
 | **Community** | An individual or organisation from the community. No formal verification | 
+
+```hcl
+terraform {
+  required_providers {
+    # Official tier
+    aws = {
+      source  = "hashicorp/aws"
+      version = "~> 5.0"
+    }
+
+    # Partner tier example
+    datadog = {
+      source  = "DataDog/datadog"
+      version = "~> 3.0"
+    }
+
+    # Community tier example
+    k8s = {
+      source  = "banzaicloud/k8s"
+      version = "~> 0.10"
+    }
+  }
+}
+```
 
 > **ON THE EXAM:** The tier tells you who supports it, not how it installs. All three install identically with `terraform init`.
 
@@ -72,6 +143,24 @@
 
   * Republish the same provider under a different namespace and Terraform treats it as an entirely different provider.
 
+```hcl
+terraform {
+  required_providers {
+    # Explicit hostname + namespace + type
+    aws_explicit = {
+      source  = "registry.terraform.io/hashicorp/aws"
+      version = "~> 5.0"
+    }
+
+    # Omitted hostname defaults to registry.terraform.io
+    aws_default_host = {
+      source  = "hashicorp/aws"
+      version = "~> 5.0"
+    }
+  }
+}
+```
+
 > **ON THE EXAM:** Source addresses are case-insensitive, but write types in lowercase. `hashicorp/aws` and `registry.terraform.io/hashicorp/aws` are the same provider.
 
 ## 6. Source Address or Local Name?
@@ -86,6 +175,26 @@
 
 * **The Tiebreaker:** The local name is the key in `required_providers`. The source address is its value. Everything after that refers to the local name.
 
+```hcl
+terraform {
+  required_providers {
+    # <local_name> = { source = "<source_address>" }
+    random = {
+      source  = "hashicorp/random"
+      version = "~> 3.6"
+    }
+  }
+}
+
+# Local name used in provider block
+provider "random" {}
+
+# Local name used as prefix of resource type "random_pet"
+resource "random_pet" "server_name" {
+  length = 2
+}
+```
+
 ## 7. `required_providers`: Declare Before You Configure
 
 * Nested inside the top-level `terraform` block. Every module should declare the providers it requires.
@@ -98,6 +207,28 @@
 
 * `terraform init` reads this block, downloads the plugins, and records exact versions in the lock file.
 
+```hcl
+terraform {
+  required_providers {
+    # Good: explicit source and version constraint
+    northwind_dns = {
+      source  = "northwind/dns"
+      version = "~> 1.2"
+    }
+
+    # Risky: omitted source implies registry.terraform.io/hashicorp/northwind_dns
+    ambiguous_example = {
+      version = "~> 1.0"
+    }
+  }
+}
+```
+
+```bash
+terraform init
+terraform providers
+```
+
 > **ON THE EXAM:** Always write `source` explicitly. The implied `hashicorp` namespace is a transitional aid, not a convenience.
 
 ## 8. `required_providers` or a Provider Block?
@@ -109,6 +240,29 @@
 | Names the source address | Region, endpoints, credentials, defaults | 
 | Constrains the version | Optional if the provider needs no settings | 
 | Read by `terraform init` to install | Read at plan and apply time | 
+
+```hcl
+# 1. Declaration: which plugin and version to install
+terraform {
+  required_providers {
+    aws = {
+      source  = "hashicorp/aws"
+      version = "~> 5.90"
+    }
+  }
+}
+
+# 2. Configuration: how the installed plugin behaves at runtime
+provider "aws" {
+  region = "eu-central-1"
+
+  default_tags {
+    tags = {
+      ManagedBy = "Terraform"
+    }
+  }
+}
+```
 
 * **The Tiebreaker:** Declaration installs. Configuration parameterises. A provider block alone will not install anything.
 
@@ -124,6 +278,21 @@
 
 * HCP Terraform’s answer is dynamic credentials: short-lived, issued per run, never stored (Module 21).
 
+```hcl
+# Preferred: no static keys or secrets in HCL
+provider "aws" {
+  region  = "eu-central-1"
+  profile = "coriander-prod"
+}
+```
+
+```bash
+# Supplying credentials via environment variables instead of hardcoding in .tf files
+export AWS_REGION="eu-central-1"
+export AWS_ACCESS_KEY_ID="ASIA..."
+export AWS_SECRET_ACCESS_KEY="..."
+```
+
 > **ON THE EXAM:** Same rule as Module 1’s secrets scenario, one level lower. Configuration in version control, credentials never.
 
 ## 10. Aliases: Several Configurations of One Provider
@@ -138,6 +307,28 @@
 
 * Aliases do not install anything extra. It is one plugin, configured more than once.
 
+```hcl
+# Default AWS provider (no alias)
+provider "aws" {
+  region = "eu-central-1"
+}
+
+# Second configuration of the same AWS provider plugin
+provider "aws" {
+  alias  = "tokyo"
+  region = "ap-northeast-1"
+}
+
+resource "aws_s3_bucket" "primary" {
+  bucket = "coriander-records-frankfurt"
+}
+
+resource "aws_s3_bucket" "secondary" {
+  provider = aws.tokyo
+  bucket   = "coriander-records-tokyo"
+}
+```
+
 > **ON THE EXAM:** Objective 2c is about writing configuration with multiple providers. Aliases are how you use the same provider twice.
 
 ## 11. Which Configuration Does a Resource Use?
@@ -149,6 +340,30 @@
 | Two providers, same type name | You must set `provider` on every resource | 
 | Child module needs an alias | Pass it with the `providers` meta-argument | 
 | Child module defines its own | Discouraged. Pass configuration in instead | 
+
+```hcl
+module "regional_storage" {
+  source = "./modules/storage"
+
+  # Passing the aliased provider configuration into the child module
+  providers = {
+    aws       = aws
+    aws.alt   = aws.tokyo
+  }
+}
+```
+
+```hcl
+# Inside ./modules/storage/versions.tf
+terraform {
+  required_providers {
+    aws = {
+      source                = "hashicorp/aws"
+      configuration_aliases = [aws.alt]
+    }
+  }
+}
+```
 
 > **ON THE EXAM:** Modules inherit default configurations only. Aliased ones must be passed in.
 
@@ -164,6 +379,35 @@
 
 * More typing, and deliberately so. Ambiguity here is far more expensive than verbosity.
 
+```hcl
+terraform {
+  required_providers {
+    hashicorp-http = {
+      source  = "hashicorp/http"
+      version = "~> 3.4"
+    }
+
+    mycorp-http = {
+      source  = "mycorp/http"
+      version = "~> 1.0"
+    }
+  }
+}
+
+provider "hashicorp-http" {}
+provider "mycorp-http" {}
+
+data "http" "config_doc" {
+  provider = hashicorp-http
+  url      = "https://example.com/config.json"
+}
+
+resource "http_health_check" "service" {
+  provider = mycorp-http
+  endpoint = "https://service.internal/health"
+}
+```
+
 > **ON THE EXAM:** Renaming breaks the type-prefix shortcut. That is the cost, and it is why preferred local names are the default advice.
 
 ## 13. Two Providers That Break the Pattern
@@ -178,6 +422,32 @@
 
 * Distribute them through a filesystem mirror or a private registry. The address needs a hostname; the hostname need not resolve.
 
+```hcl
+# Built-in provider data source (no declaration or download needed)
+data "terraform_remote_state" "network" {
+  backend = "local"
+
+  config = {
+    path = "../network/terraform.tfstate"
+  }
+}
+
+# In-house provider with a custom domain hostname
+terraform {
+  required_providers {
+    mainframe = {
+      source  = "terraform.example.com/bank/mainframe"
+      version = "1.0.0"
+    }
+  }
+}
+```
+
+```bash
+# Running init against a local filesystem mirror
+terraform init -plugin-dir=/opt/terraform/plugins
+```
+
 > **ON THE EXAM:** A source address is an identifier first and a download location second. It does not have to point at a real service.
 
 ## 14. Where the Plugins Actually Land
@@ -191,6 +461,23 @@
 * Provider binaries are large. Downloading them per project, per branch, adds up quickly.
 
 * A plugin cache directory shares one copy across every configuration on the machine.
+
+```text
+# .gitignore
+.terraform/
+*.tfstate
+*.tfstate.*
+```
+
+```hcl
+# ~/.terraformrc or %APPDATA%\terraform.rc
+plugin_cache_dir = "$HOME/.terraform.d/plugin-cache"
+```
+
+```bash
+git status
+ls -la .terraform/providers
+```
 
 > **ON THE EXAM:** Two files named almost identically, opposite treatment. Ignore the `.terraform` directory. Commit the `.terraform.lock.hcl` file.
 

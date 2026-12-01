@@ -20,6 +20,18 @@
 
 * Identity is positional. Remove the first element and every later instance is renumbered.
 
+```hcl
+resource "aws_instance" "worker" {
+  count         = 3
+  ami           = "ami-0c55b159cbfafe1f0"
+  instance_type = "t3.micro"
+
+  tags = {
+    Name = "worker-${count.index}"
+  }
+}
+```
+
 > **ON THE EXAM:** Use `count` when the instances differ only in number. The moment they have meaningful names, positions become a liability.
 
 ## 2. The Conditional Resource Pattern
@@ -33,6 +45,23 @@
 * The cost: the resource still uses index zero, so references need `[0]` even when there is only one.
 
 * `for_each` over an empty map achieves the same thing, and keeps named addressing.
+
+```hcl
+variable "enable_bastion" {
+  type    = bool
+  default = false
+}
+
+resource "aws_instance" "bastion" {
+  count         = var.enable_bastion ? 1 : 0
+  ami           = "ami-0c55b159cbfafe1f0"
+  instance_type = "t3.micro"
+}
+
+output "bastion_public_ip" {
+  value = try(aws_instance.bastion[0].public_ip, null)
+}
+```
 
 > **ON THE EXAM:** `count = 0` is the idiomatic answer to ‘create this only in production’. Expect it as a correct option.
 
@@ -48,6 +77,18 @@
 
 * Instances form a map, addressed with a string in square brackets.
 
+```hcl
+variable "buckets" {
+  type    = list(string)
+  default = ["logs", "metrics", "backups"]
+}
+
+resource "aws_s3_bucket" "team_buckets" {
+  for_each = toset(var.buckets)
+  bucket   = "coriander-${each.key}"
+}
+```
+
 > **ON THE EXAM:** Each instance is associated with a distinct infrastructure object, tracked by key. Adding or removing a member touches only that member.
 
 ## 4. Working an Example
@@ -59,6 +100,23 @@
 | `["a", "b"]` | **Error.** A list is not accepted; wrap it in `toset` | 
 | `{}` | No instances. Valid, and the empty-map conditional pattern | 
 | `var.names` (a list) | **Error**, unless converted. This is the usual first mistake | 
+
+```hcl
+resource "aws_instance" "service" {
+  for_each = {
+    web = 2
+    api = 5
+  }
+
+  ami           = "ami-0c55b159cbfafe1f0"
+  instance_type = "t3.micro"
+
+  tags = {
+    Role      = each.key
+    PortCount = tostring(each.value)
+  }
+}
+```
 
 > **ON THE EXAM:** A set makes key and value identical. A map is the only way to carry a payload alongside the key.
 
@@ -74,6 +132,30 @@
 
 * This is Module 9’s `for` expression and this module's `for_each` working together.
 
+```hcl
+variable "subnets" {
+  type = list(object({
+    name = string
+    cidr = string
+  }))
+  default = [
+    { name = "app", cidr = "10.0.1.0/24" },
+    { name = "db",  cidr = "10.0.2.0/24" },
+  ]
+}
+
+resource "aws_subnet" "tiered" {
+  for_each = { for s in var.subnets : s.name => s }
+
+  vpc_id     = aws_vpc.main.id
+  cidr_block = each.value.cidr
+
+  tags = {
+    Name = each.key
+  }
+}
+```
+
 > **ON THE EXAM:** Key on something the caller controls and will not change, such as a name. Never on something derived or generated.
 
 ## 6. `count` or `for_each`?
@@ -86,6 +168,21 @@
 | Conditional creation with zero | Adding or removing one is safe | 
 | Identity is a position | Identity is a key | 
 
+```hcl
+# Positional (count): interchangeable workers
+resource "aws_instance" "pool" {
+  count         = 2
+  ami           = "ami-0c55b159cbfafe1f0"
+  instance_type = "t3.micro"
+}
+
+# Keyed (for_each): distinct named environments
+resource "aws_s3_bucket" "env_state" {
+  for_each = toset(["dev", "stage"])
+  bucket   = "state-${each.key}"
+}
+```
+
 * **The Tiebreaker:** Ask whether removing the middle item should disturb the others. With `count` it does. With `for_each` it never does.
 
 ## 7. How Instances Are Addressed
@@ -97,6 +194,12 @@
 | **`count` on a module** | `module.app[0]` | 
 | **`for_each` on a module** | `module.app["eu-west-1"]` | 
 | **Neither** | `aws_instance.web` — no index at all | 
+
+```bash
+terraform state show 'aws_instance.worker[0]'
+terraform state show 'aws_instance.service["api"]'
+terraform state show 'module.app["eu-west-1"]'
+```
 
 > **ON THE EXAM:** These addresses appear in plan output, in `-target`, in state commands and in `moved` blocks. Recognising them is worth marks on its own.
 
@@ -112,6 +215,24 @@
 
 * The real fix is structural: key on something you already know, such as a variable, not on a generated identifier.
 
+```hcl
+variable "server_names" {
+  type    = list(string)
+  default = ["app-1", "app-2"]
+}
+
+# Good: key comes from known input; computed IP is used inside the block body
+resource "aws_route53_record" "server_a" {
+  for_each = toset(var.server_names)
+
+  zone_id = aws_route53_zone.internal.zone_id
+  name    = "${each.key}.internal.example.com"
+  type    = "A"
+  ttl     = 300
+  records = [aws_instance.app[each.key].private_ip]
+}
+```
+
 > **ON THE EXAM:** The instance key becomes part of the resource address, and addresses build the graph. Terraform cannot plan a graph it cannot name.
 
 ## 9. Two Things `for_each` Will Not Accept
@@ -125,6 +246,12 @@
 * That follows from addressing. A key becomes part of a resource address, and addresses are printed everywhere.
 
 * Both restrictions are documented rules, not quirks. Expect them as options.
+
+```hcl
+# Invalid patterns (not allowed as for_each keys/collections):
+# 1. Impure function: for_each = toset([uuid()])
+# 2. Sensitive value:   for_each = toset(var.sensitive_names)
+```
 
 > **ON THE EXAM:** Sensitive values cannot be instance keys, because an instance key is a name that will appear in plans, state and error messages.
 
@@ -140,6 +267,19 @@
 
 * Aliased providers still have to be passed in explicitly with the `providers` meta-argument, as in Module 2.
 
+```hcl
+module "regional_service" {
+  for_each = toset(["eu-central-1", "eu-west-1"])
+  source   = "./modules/service"
+
+  region = each.key
+}
+
+output "regional_endpoints" {
+  value = { for k, m in module.regional_service : k => m.endpoint }
+}
+```
+
 > **ON THE EXAM:** Repeating a module multiplies everything inside it. That is powerful, and it makes the blast radius of a key change much larger.
 
 ## 11. Switching Between Them
@@ -153,6 +293,22 @@
 * `moved` blocks tell Terraform an instance was renamed rather than replaced (Module 17).
 
 * The alternative is `terraform state mv` per instance, which is the same idea done by hand.
+
+```hcl
+moved {
+  from = aws_s3_bucket.team_buckets[0]
+  to   = aws_s3_bucket.team_buckets["logs"]
+}
+
+moved {
+  from = aws_s3_bucket.team_buckets[1]
+  to   = aws_s3_bucket.team_buckets["metrics"]
+}
+```
+
+```bash
+terraform plan
+```
 
 > **ON THE EXAM:** The migration is safe and it is not automatic. Without `moved` blocks, a purely cosmetic refactor destroys production.
 
@@ -168,6 +324,35 @@
 
 * With a set, key and value are identical, and HashiCorp says the key should not be used.
 
+```hcl
+variable "ingress_rules" {
+  type = list(object({
+    description = string
+    from_port   = number
+    to_port     = number
+    cidr_blocks = list(string)
+  }))
+  default = []
+}
+
+resource "aws_security_group" "app" {
+  name = "app-sg"
+
+  dynamic "ingress" {
+    for_each = { for r in var.ingress_rules : r.description => r }
+    iterator = rule
+
+    content {
+      description = rule.value.description
+      from_port   = rule.value.from_port
+      to_port     = rule.value.to_port
+      protocol    = "tcp"
+      cidr_blocks = rule.value.cidr_blocks
+    }
+  }
+}
+```
+
 > **ON THE EXAM:** `count` and `for_each` repeat the resource. `dynamic` repeats a block inside it. Questions rely on that confusion.
 
 ## 13. What a Dynamic Block Cannot Generate
@@ -182,6 +367,14 @@
 
 * The `for_each` value must be a collection with one element per desired nested block.
 
+```hcl
+# Not valid: lifecycle is a meta-argument block and cannot be generated dynamically
+# resource "aws_s3_bucket" "example" {
+#   bucket = "example"
+#   dynamic "lifecycle" { ... } # Error: Blocks of type "lifecycle" are not expected here.
+# }
+```
+
 > **ON THE EXAM:** Meta-arguments are read before expressions are evaluated. Anything Terraform needs early cannot be produced by something evaluated late.
 
 ## 14. HashiCorp’s Own Warning
@@ -195,6 +388,20 @@
 * Dynamically generated configuration is harder to trace, which makes troubleshooting harder too.
 
 * Same shape as the `-target` warning in Module 5. Powerful, documented, and explicitly not for routine use.
+
+```hcl
+# Often clearer in a root configuration than a dynamic block when rules are fixed:
+resource "aws_security_group" "web" {
+  name = "web-sg"
+
+  ingress {
+    from_port   = 443
+    to_port     = 443
+    protocol    = "tcp"
+    cidr_blocks = ["0.0.0.0/0"]
+  }
+}
+```
 
 > **ON THE EXAM:** If a scenario uses `dynamic` blocks to avoid typing three nearly identical rules, the answer is usually to type the three rules.
 

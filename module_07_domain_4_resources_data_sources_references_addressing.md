@@ -20,6 +20,18 @@
 
 * Two resources in one module cannot share a type and name. That pair must be unique.
 
+```hcl
+# Resource address: aws_instance.app_server
+resource "aws_instance" "app_server" {
+  ami           = "ami-0c55b159cbfafe1f0"
+  instance_type = "t3.micro"
+
+  tags = {
+    Name = "app-server"
+  }
+}
+```
+
 > **ON THE EXAM:** The name is for you and for the dependency graph. Providers never see it, so renaming a resource means Terraform thinks you deleted one and made another.
 
 ## 2. Arguments or Attributes?
@@ -32,6 +44,18 @@
 | Known before anything is created | Computed ones are unknown until apply | 
 | Changing one may update or replace | Referenced by other resources | 
 
+```hcl
+resource "aws_vpc" "main" {
+  # Argument supplied in configuration
+  cidr_block = "10.0.0.0/16"
+}
+
+output "vpc_id" {
+  # Computed attribute populated by the provider after creation
+  value = aws_vpc.main.id
+}
+```
+
 * **The Tiebreaker:** `(known after apply)` in a plan means a computed attribute. The provider decides it, so Terraform genuinely cannot say in advance.
 
 ## 3. The Four Things Terraform Can Do to a Resource
@@ -43,6 +67,11 @@
 | **Replace** | An argument changed that the provider cannot change live | 
 | **Destroy** | It has a binding in state and is no longer in configuration | 
 | **No action** | Configuration, state and reality all agree | 
+
+```bash
+terraform plan
+terraform apply
+```
 
 > **ON THE EXAM:** The provider decides which attributes force replacement, not Terraform. That is why the same change is trivial on one resource type and destructive on another.
 
@@ -58,6 +87,19 @@
 
 * A data source creates nothing and destroys nothing. It appears in state only as a cached read.
 
+```hcl
+# Data source address: data.aws_ami.ubuntu
+data "aws_ami" "ubuntu" {
+  most_recent = true
+  owners      = ["099720109477"]
+
+  filter {
+    name   = "name"
+    values = ["ubuntu/images/hvm-ssd/ubuntu-jammy-22.04-amd64-server-*"]
+  }
+}
+```
+
 > **ON THE EXAM:** Resource address: `type.name`. Data source address: `data.type.name`. That extra segment is examinable.
 
 ## 5. `resource` or `data`?
@@ -69,6 +111,21 @@
 | Its lifecycle is yours to control | Created outside Terraform entirely | 
 | Destroying the config destroys the object | You need its attributes, not control of it | 
 | It appears in state as a binding | Destroying the config leaves it untouched | 
+
+```hcl
+# Reads an existing VPC managed elsewhere (survives if this config is destroyed)
+data "aws_vpc" "shared" {
+  tags = {
+    Name = "shared-platform-vpc"
+  }
+}
+
+# Creates a subnet owned by this configuration
+resource "aws_subnet" "workload" {
+  vpc_id     = data.aws_vpc.shared.id
+  cidr_block = "10.20.1.0/24"
+}
+```
 
 * **The Tiebreaker:** Ask what should happen on destroy. If the answer is ‘that object must survive’, it is a data source.
 
@@ -84,6 +141,22 @@
 
 * Terraform says so in the plan: `will be read during apply`, with the reason in brackets.
 
+```hcl
+resource "aws_vpc" "app" {
+  cidr_block = "10.50.0.0/16"
+}
+
+# Read may defer to apply if aws_vpc.app is being created/changed
+data "aws_subnet" "selected" {
+  vpc_id = aws_vpc.app.id
+
+  filter {
+    name   = "cidr-block"
+    values = ["10.50.1.0/24"]
+  }
+}
+```
+
 > **ON THE EXAM:** A deferred read is contagious. Anything referencing that data source becomes unknown at plan time too.
 
 ## 7. `depends_on` on a Data Source, and Why to Avoid It
@@ -97,6 +170,23 @@
 * So the plan becomes far less informative, which defeats the reason plans exist.
 
 * Prefer an implicit dependency through an attribute reference. Reserve `depends_on` for what references cannot express.
+
+```hcl
+# Preferred: implicit dependency via attribute reference
+data "aws_subnet" "from_ref" {
+  vpc_id = aws_vpc.app.id
+}
+
+# Avoid when a direct reference works: explicit depends_on defers read if dependency changes
+data "aws_subnet" "from_depends_on" {
+  filter {
+    name   = "vpc-id"
+    values = ["vpc-12345678"]
+  }
+
+  depends_on = [aws_vpc.app]
+}
+```
 
 > **ON THE EXAM:** `depends_on` guarantees ordering. It never guarantees the data source will find what it is looking for.
 
@@ -112,6 +202,22 @@
 
 * Destroy runs the graph in reverse, using the dependency metadata state retains, as in Module 4.
 
+```hcl
+resource "aws_security_group" "app_sg" {
+  name = "app-sg"
+}
+
+# Implicit dependency on aws_security_group.app_sg via attribute reference
+resource "aws_security_group_rule" "allow_https" {
+  type              = "ingress"
+  from_port         = 443
+  to_port           = 443
+  protocol          = "tcp"
+  cidr_blocks       = ["0.0.0.0/0"]
+  security_group_id = aws_security_group.app_sg.id
+}
+```
+
 > **ON THE EXAM:** A reference is not just a way to read a value. It is how you tell Terraform that one thing must exist before another.
 
 ## 9. Reference Syntax
@@ -124,6 +230,23 @@
 | **A local value** | `local.common_tags` | 
 | **A child module output** | `module.network.vpc_id` | 
 | **The current workspace name** | `terraform.workspace` | 
+
+```hcl
+locals {
+  common_tags = {
+    Environment = terraform.workspace
+  }
+}
+
+output "example_summary" {
+  value = {
+    ami       = data.aws_ami.ubuntu.id
+    vpc_id    = module.network.vpc_id
+    tags      = local.common_tags
+    workspace = terraform.workspace
+  }
+}
+```
 
 > **ON THE EXAM:** Six shapes cover almost everything. Only data sources and module outputs need a prefix segment.
 
@@ -139,6 +262,18 @@
 
 * The same syntax is used by `-target`, by the state commands, and by `moved` and `import` blocks.
 
+```hcl
+# count instance address: aws_instance.worker[0]
+# for_each instance address: aws_subnet.tier["app"]
+# module resource instance address: module.network.aws_vpc.main
+```
+
+```bash
+terraform state show 'aws_instance.worker[0]'
+terraform state show 'aws_subnet.tier["app"]'
+terraform state show 'module.network.aws_vpc.main'
+```
+
 > **ON THE EXAM:** Learn this syntax once. It reappears in `-target`, `terraform state mv`, and the `moved`, `removed` and `import` blocks.
 
 ## 11. Values That Are Not Resources
@@ -152,6 +287,13 @@
 * `terraform.workspace` gives the current workspace name, which lets configuration vary by environment.
 
 * These are named values, not resources. They have no attributes and create no dependencies.
+
+```hcl
+locals {
+  bootstrap_script = file("${path.module}/scripts/bootstrap.sh")
+  env_name         = terraform.workspace
+}
+```
 
 > **ON THE EXAM:** `path.module` and `path.root` differ the moment your code lives in a child module. That difference is the whole point.
 
@@ -167,6 +309,30 @@
 
 * `depends_on` can create cycles too, and is a common cause when it is added carelessly.
 
+```hcl
+# Example pattern: separate association resource avoids A <-> B cycles
+resource "aws_security_group" "sg_a" {
+  name = "sg-a"
+}
+
+resource "aws_security_group" "sg_b" {
+  name = "sg-b"
+}
+
+resource "aws_security_group_rule" "a_to_b" {
+  type                     = "ingress"
+  from_port                = 8080
+  to_port                  = 8080
+  protocol                 = "tcp"
+  security_group_id        = aws_security_group.sg_a.id
+  source_security_group_id = aws_security_group.sg_b.id
+}
+```
+
+```bash
+terraform graph
+```
+
 > **ON THE EXAM:** A cycle error is a modelling problem, not a syntax problem. Terraform is telling you the relationship you described is impossible.
 
 ## 13. Getting a Value From Somewhere Else
@@ -178,6 +344,25 @@
 | Always current at plan time | Only exposes declared outputs | 
 | No coupling to another state file | Requires access to that backend | 
 | Works for anything Terraform did not create | Couples the two configurations together | 
+
+```hcl
+# Option A: Query the platform via a data source
+data "aws_vpc" "network_vpc" {
+  tags = {
+    Name = "prod-vpc"
+  }
+}
+
+# Option B: Read outputs from another configuration's state
+data "terraform_remote_state" "network" {
+  backend = "s3"
+  config = {
+    bucket = "coriander-tfstate-prod"
+    key    = "network/terraform.tfstate"
+    region = "eu-central-1"
+  }
+}
+```
 
 * **The Tiebreaker:** Prefer a data source. Remote state couples two configurations and exposes whatever that state contains to whoever can read it.
 
@@ -192,6 +377,13 @@
 * Better answers: `cloud-init` or user data for bootstrapping, and a configuration management tool afterwards.
 
 * `terraform_data` is the built-in replacement for the old `null_resource` pattern.
+
+```hcl
+# Built-in replacement pattern using terraform_data instead of null_resource
+resource "terraform_data" "replacement_trigger" {
+  input = aws_instance.web.id
+}
+```
 
 > **ON THE EXAM:** Provisioners are not named in the 004 objectives. Know what they are, know they are discouraged, and do not expect them to be the answer.
 

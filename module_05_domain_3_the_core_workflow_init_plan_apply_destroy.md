@@ -18,6 +18,18 @@
 
 4. **Apply:** Execute the plan against the provider APIs.
 
+```bash
+# 1. Write configuration
+cat <<'EOF' > main.tf
+resource "null_resource" "example" {}
+EOF
+
+# 2. Init -> 3. Plan -> 4. Apply
+terraform init
+terraform plan
+terraform apply
+```
+
 > **ON THE EXAM:** `init` runs once per working directory, and again whenever its inputs change. `plan` and `apply` are the loop you live in.
 
 ## 2. What `terraform init` Actually Does
@@ -31,6 +43,27 @@
 * Safe to run repeatedly. It will not destroy anything and will not change existing state.
 
 * It does not create infrastructure, read your variables, or contact your cloud provider's resource APIs.
+
+```hcl
+terraform {
+  required_providers {
+    random = {
+      source  = "hashicorp/random"
+      version = "~> 3.6"
+    }
+  }
+}
+
+module "labels" {
+  source  = "cloudposse/label/null"
+  version = "0.25.0"
+}
+```
+
+```bash
+terraform init
+ls -la .terraform/modules
+```
 
 > **ON THE EXAM:** Three responsibilities: **backend, providers, modules**. Almost every `init` question is about one of those three changing.
 
@@ -46,6 +79,12 @@
 
 * Other commands detect this and tell you. The error asking you to run `init` is not a bug.
 
+```bash
+git clone https://example.com/infra-repo.git
+cd infra-repo/environments/prod
+terraform init
+```
+
 > **ON THE EXAM:** Backend, providers, modules. If one of those three changed, `init` needs running. Nothing else requires it.
 
 ## 4. The `init` Flags Worth Knowing
@@ -58,6 +97,13 @@
 | **`-backend-config=...`** | Supply backend settings from a file or key-value pair at init time | 
 | **`-input=false`** | Never prompt. Essential in automation, where there is nobody to answer | 
 | **`-get=false`** | Skip module installation. Rarely useful outside constrained environments | 
+
+```bash
+terraform init -upgrade
+terraform init -migrate-state
+terraform init -reconfigure
+terraform init -backend-config=backend.hcl -input=false
+```
 
 > **ON THE EXAM:** `-reconfigure` and `-migrate-state` both change backends. Only one offers to bring your state with it.
 
@@ -73,6 +119,17 @@
 
 * If nothing differs, Terraform reports that no actions need to be taken.
 
+```hcl
+resource "aws_instance" "web" {
+  ami           = "ami-0c55b159cbfafe1f0"
+  instance_type = "t3.small"
+}
+```
+
+```bash
+terraform plan
+```
+
 > **ON THE EXAM:** Three operations in order: **refresh, compare, propose**. That is Module 4's three-input model as a command.
 
 ## 6. Speculative Plan or Saved Plan?
@@ -84,6 +141,15 @@
 | No intent to apply it | Passed to `apply` as an argument | 
 | Ideal before code review | Applied exactly as written, no prompt | 
 | Cannot be handed to `apply` | Intended mainly for automation | 
+
+```bash
+# Speculative plan (preview only)
+terraform plan
+
+# Saved plan (can be passed directly to apply)
+terraform plan -out=tfplan
+terraform apply tfplan
+```
 
 * **The Tiebreaker:** A saved plan applies without asking, because you already approved it when you generated it. That is the point and the risk.
 
@@ -99,6 +165,13 @@
 
 * Never name it with a `.tf` suffix. Terraform would try to parse it as configuration and every later command breaks.
 
+```bash
+# Generate a plan file, apply it, and clean it up promptly
+terraform plan -out=run.tfplan
+terraform apply run.tfplan
+rm -f run.tfplan
+```
+
 > **ON THE EXAM:** The same lesson as state in Module 4. Obscured on screen has never meant absent from the file.
 
 ## 8. The Three Planning Modes
@@ -108,6 +181,12 @@
 | **Normal** | Change the remote system to match your configuration | 
 | **`-destroy`** | Destroy every remote object, leaving an empty state | 
 | **`-refresh-only`** | Update state and outputs to match reality. Change no infrastructure | 
+
+```bash
+terraform plan
+terraform plan -destroy
+terraform plan -refresh-only
+```
 
 > **ON THE EXAM:** Mutually exclusive. Choosing one disables normal mode, and you cannot combine two.
 
@@ -120,6 +199,13 @@
 | **`-target=ADDRESS`** | Restrict planning to an address and everything it depends on | 
 | **`-var 'name=value'`** | Set one input variable. No spaces around the equals sign | 
 | **`-var-file=FILE`** | Set many from a `.tfvars` file. Preferred over `-var` for anything complex | 
+
+```bash
+terraform plan -refresh=false
+terraform plan -replace=aws_instance.web
+terraform plan -target=aws_s3_bucket.logs
+terraform plan -var 'instance_type=t3.medium' -var-file=prod.tfvars
+```
 
 > **ON THE EXAM:** These work on both `plan` and `apply`. `-replace` cannot be combined with `-destroy`, and `-refresh=false` is invalid in `refresh-only` mode.
 
@@ -135,6 +221,26 @@
 
 * Then share values between them with data sources, so the architecture stays connected.
 
+```hcl
+# Preferred cross-stack wiring via data source instead of routine -target
+data "terraform_remote_state" "vpc" {
+  backend = "local"
+  config = {
+    path = "../vpc/terraform.tfstate"
+  }
+}
+
+resource "aws_subnet" "app" {
+  vpc_id     = data.terraform_remote_state.vpc.outputs.vpc_id
+  cidr_block = "10.0.10.0/24"
+}
+```
+
+```bash
+# Exceptional recovery use only
+terraform apply -target=aws_subnet.app
+```
+
 > **ON THE EXAM:** If a scenario uses `-target` as a routine habit, that habit is the wrong answer. It is a recovery tool.
 
 ## 11. `-replace`, and the Command It Superseded
@@ -148,6 +254,11 @@
 * `terraform taint` did this by editing state directly, with no preview. It is deprecated.
 
 * `-replace` arrived in v0.15.2. Use `taint` only on versions older than that.
+
+```bash
+terraform plan -replace="aws_instance.web"
+terraform apply -replace="aws_instance.web"
+```
 
 > **ON THE EXAM:** The improvement is visibility. `taint` changed state and hoped; `-replace` shows you the replacement in a plan first.
 
@@ -163,6 +274,17 @@
 
 * A saved plan can go stale. Other changes may have landed since it was generated.
 
+```bash
+# Interactive plan + prompt + apply
+terraform apply
+
+# Execute a previously saved plan without prompting
+terraform apply tfplan
+
+# Apply in refresh-only mode
+terraform apply -refresh-only
+```
+
 > **ON THE EXAM:** `apply` never prompts for a saved plan. The approval is considered to have happened when the plan was created.
 
 ## 13. `terraform destroy`
@@ -177,6 +299,21 @@
 
 * It shows a plan and prompts, exactly like `apply`. `-auto-approve` skips that, and rarely should.
 
+```hcl
+resource "aws_s3_bucket" "critical_audit" {
+  bucket = "coriander-audit-logs"
+
+  lifecycle {
+    prevent_destroy = true
+  }
+}
+```
+
+```bash
+terraform destroy
+terraform apply -destroy
+```
+
 > **ON THE EXAM:** `destroy` is not a separate mechanism. Knowing it is `apply` in a different mode explains why its flags are the same.
 
 ## 14. Flags for Running in Automation
@@ -189,6 +326,11 @@
 | **`-lock-timeout=DURATION`** | Wait for a held lock instead of failing immediately | 
 | **`-no-color`** | Strips terminal formatting for systems that cannot render it | 
 | **`-parallelism=n`** | Limits concurrent operations while walking the graph. Defaults to `10` | 
+
+```bash
+terraform plan -input=false -detailed-exitcode -no-color -out=tfplan
+terraform apply -input=false -auto-approve -lock-timeout=5m -parallelism=10 tfplan
+```
 
 > **ON THE EXAM:** `-detailed-exitcode` is the one people forget. Without it, a plan with changes and a plan with none both exit zero.
 

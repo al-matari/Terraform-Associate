@@ -17,6 +17,20 @@
 | **Structural** | `object`, `tuple`. Each attribute or position typed separately | 
 | **Special** | `any` accepts anything. `null` means absent | 
 
+```hcl
+variable "service_config" {
+  type = object({
+    name     = string
+    replicas = number
+    enabled  = bool
+  })
+}
+
+variable "tuple_example" {
+  type = tuple([string, number, bool])
+}
+```
+
 > **ON THE EXAM:** Collections are homogeneous and structural types are not. That is the line between the two families.
 
 ## 2. `list` or `set`?
@@ -29,6 +43,13 @@
 | Order is preserved and meaningful | Order is not preserved or meaningful | 
 | Reordering it is a real change | Reordering it is not a change | 
 
+```hcl
+locals {
+  ordered_ports = [80, 443, 80]
+  unique_teams  = toset(["atlas", "beacon", "atlas"])
+}
+```
+
 * **The Tiebreaker:** This is the most consequential distinction in the type system, because `count` uses positions and `for_each` uses keys (Module 10).
 
 ## 3. `map` or `object`?
@@ -40,6 +61,24 @@
 | Every value has the same type | Each attribute has its own type | 
 | Add keys freely without changing the type | Adding an attribute changes the type | 
 | Good for tags and lookup tables | Good for a structured settings block | 
+
+```hcl
+variable "labels" {
+  type = map(string)
+  default = {
+    env  = "prod"
+    team = "platform"
+  }
+}
+
+variable "endpoint" {
+  type = object({
+    host = string
+    port = number
+    tls  = bool
+  })
+}
+```
 
 * **The Tiebreaker:** If callers invent the keys, it is a `map`. If you fix the keys and they vary in type, it is an `object`.
 
@@ -55,6 +94,19 @@
 
 * Setting an argument to `null` tells Terraform to use the provider default, as if you had omitted it.
 
+```hcl
+resource "aws_s3_bucket" "example" {
+  bucket = "coriander-bucket"
+  # Passing null omits the argument and falls back to provider default behavior
+  force_destroy = null
+}
+```
+
+```shell
+echo 'tonumber("5")' | terraform console
+echo 'toset(["b", "a", "b"])' | terraform console
+```
+
 > **ON THE EXAM:** `null` is not zero, not empty, and not false. It means ‘no value here’, and providers treat it as omission.
 
 ## 5. Operators and the Conditional Expression
@@ -68,6 +120,18 @@
 * There is no `if` statement in Terraform. The conditional expression is the only branching form.
 
 * Common pattern: choose an instance size or a count based on the environment name.
+
+```hcl
+variable "env" {
+  type    = string
+  default = "staging"
+}
+
+locals {
+  instance_type = var.env == "prod" ? "m6i.large" : "t3.micro"
+  replica_count = var.env == "prod" ? 3 : 1
+}
+```
 
 > **ON THE EXAM:** Terraform is declarative, so there is no control flow. Conditionals choose between values, they do not choose whether code runs.
 
@@ -83,6 +147,16 @@
 
 * This is not a loop that creates resources. It builds a value. Resource repetition is `count` and `for_each`.
 
+```hcl
+locals {
+  names = ["alpha", "beta", "gamma"]
+
+  upper_names    = [for n in local.names : upper(n)]
+  filtered_names = [for n in local.names : n if n != "beta"]
+  name_map       = { for n in local.names : n => "${n}.internal" }
+}
+```
+
 > **ON THE EXAM:** `for` expressions build values. `count` and `for_each` build resources. Confusing the two is a common wrong answer.
 
 ## 7. Splat Expressions
@@ -96,6 +170,18 @@
 * It pairs naturally with `count`, where instances form a list already.
 
 * With `for_each` the instances form a map, so you want `values()` or a `for` expression instead.
+
+```hcl
+resource "aws_instance" "worker" {
+  count         = 3
+  ami           = "ami-0c55b159cbfafe1f0"
+  instance_type = "t3.micro"
+}
+
+output "worker_ids" {
+  value = aws_instance.worker[*].id
+}
+```
 
 > **ON THE EXAM:** Splat suits `count`. `for_each` produces a map, and a splat over a map is a common mistake.
 
@@ -111,6 +197,20 @@
 
 * For anything longer than a line or two, put it in a file and use `templatefile` instead.
 
+```hcl
+locals {
+  greeting = "Hello, ${var.env}!"
+
+  config_snippet = <<-EOF
+    environment = "${var.env}"
+    literal_var = "$${NOT_INTERPOLATED}"
+    %{if var.env == "prod"}
+    strict_mode = true
+    %{endif}
+  EOF
+}
+```
+
 > **ON THE EXAM:** Heredocs are for readability in configuration. Real templates belong in their own file, rendered with `templatefile`.
 
 ## 9. Functions
@@ -124,6 +224,17 @@
 * Functions are pure. Given the same inputs they return the same output, with no side effects.
 
 * `terraform console` is the right way to learn one. Type the call, see the result, no infrastructure involved.
+
+```hcl
+locals {
+  subnet_cidr = cidrsubnet("10.10.0.0/16", 8, 2)
+  host_ip     = cidrhost(local.subnet_cidr, 10)
+}
+```
+
+```shell
+echo 'cidrsubnet("10.10.0.0/16", 8, 2)' | terraform console
+```
 
 > **ON THE EXAM:** Learn the categories rather than memorising signatures. Questions name a task, and you need to know which category solves it.
 
@@ -139,6 +250,16 @@
 
 * They must be pure and offline. A provider function makes no API calls and has no side effects.
 
+```hcl
+locals {
+  parsed_arn = provider::aws::arn_parse("arn:aws:s3:::coriander-bucket")
+}
+
+output "arn_region" {
+  value = local.parsed_arn.region
+}
+```
+
 > **ON THE EXAM:** The old answer ‘Terraform has only built-in functions’ is now outdated. You still cannot write one in HCL, but providers can ship them.
 
 ## 11. Functions Worth Recognising
@@ -151,6 +272,21 @@
 | **`length` / `keys` / `values`** | Count a collection, or pull out its keys or values | 
 | **`file` / `templatefile`** | Read a file. `templatefile` also renders variables into it | 
 | **`cidrsubnet` / `cidrhost`** | Calculate subnet ranges and host addresses from a prefix | 
+
+```hcl
+locals {
+  env_settings = {
+    dev  = { retention = 7 }
+    prod = { retention = 30 }
+  }
+
+  retention_days = lookup(local.env_settings, "staging", { retention = 14 }).retention
+  merged_tags    = merge({ Team = "Core" }, { Env = "Prod", Team = "Platform" })
+  rendered_script = templatefile("${path.module}/templates/init.sh.tftpl", {
+    service_name = "billing"
+  })
+}
+```
 
 > **ON THE EXAM:** `merge` and `lookup` dominate map questions. `templatefile` is the one people reach for `file` instead of.
 
@@ -166,6 +302,18 @@
 
 * Do not wrap large expressions in `try`. It will swallow real errors and hide the cause.
 
+```hcl
+variable "raw_port" {
+  type    = string
+  default = "8080"
+}
+
+locals {
+  safe_port = try(tonumber(var.raw_port), 80)
+  is_valid  = can(tonumber(var.raw_port))
+}
+```
+
 > **ON THE EXAM:** `try` returns a value, `can` returns a boolean. That is the whole difference, and it decides which one a question wants.
 
 ## 13. Working an Example
@@ -178,6 +326,17 @@
 | `lookup({a=1}, "z", 0)` | `0`. The key is absent, so the default is returned | 
 | `[for s in ["a","b"] : upper(s)]` | A tuple holding `"A"` and `"B"` | 
 | `can(tonumber("abc"))` | `false`. The conversion errors, so `can` reports it | 
+
+```shell
+terraform console <<'EOF'
+toset(["a", "b", "a"])
+length({x = 1, y = 2})
+merge({a=1, b=2}, {b=9})
+lookup({a=1}, "z", 0)
+[for s in ["a","b"] : upper(s)]
+can(tonumber("abc"))
+EOF
+```
 
 > **ON THE EXAM:** Every one of these can be checked in `terraform console` in a few seconds. That is the fastest way to make them stick.
 
@@ -192,6 +351,10 @@
 * Type an expression, read the result. Ten minutes here beats memorising signatures.
 
 * It also shows you types, so you can see whether something is a list, a set or a tuple.
+
+```shell
+terraform console
+```
 
 > **ON THE EXAM:** This is the one hands-on habit worth building for Domain 4. The type system stops being abstract once you can inspect it.
 

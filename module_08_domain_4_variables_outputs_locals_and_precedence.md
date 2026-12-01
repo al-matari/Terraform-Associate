@@ -20,6 +20,22 @@
 
 * `validation` blocks add custom rules. Module 12 covers those in full.
 
+```hcl
+variable "environment" {
+  type        = string
+  description = "Target deployment environment name"
+  default     = "staging"
+  nullable    = false
+}
+
+variable "alert_email" {
+  type        = string
+  description = "On-call notification address (no default)"
+  sensitive   = true
+}
+
+```
+
 > **ON THE EXAM:** Declaring a variable and assigning it are separate acts. The block declares; the value arrives from one of five places.
 
 ## 2. Type Constraints, Briefly
@@ -33,6 +49,29 @@
 * `any` accepts anything, and is a decision to do no checking rather than a type.
 
 * Omit `type` entirely and Terraform accepts any value, which is the same as writing `any`.
+
+```hcl
+variable "instance_count" {
+  type    = number
+  default = 2
+}
+
+variable "enabled" {
+  type    = bool
+  default = true
+}
+
+variable "availability_zones" {
+  type    = list(string)
+  default = ["eu-central-1a", "eu-central-1b"]
+}
+
+variable "tags" {
+  type    = map(string)
+  default = {}
+}
+
+```
 
 > **ON THE EXAM:** Terraform converts between primitives where it safely can, so the string `"5"` satisfies a `number` constraint.
 
@@ -48,6 +87,12 @@
 
 * A default is not always the fix. Some values genuinely should have no safe default.
 
+```bash
+terraform plan -input=false
+terraform apply -input=false -var 'alert_email=ops@example.com'
+
+```
+
 > **ON THE EXAM:** A hanging pipeline and a missing variable look nothing alike until you know Terraform prompts. `-input=false` makes them look the same.
 
 ## 4. Variable Precedence, Lowest to Highest
@@ -60,6 +105,16 @@
 | **`terraform.tfvars.json`** | Auto-loaded, and beats the non-JSON file | 
 | **`*.auto.tfvars` and `*.auto.tfvars.json`** | Auto-loaded, in lexical order of filename | 
 | **`-var` and `-var-file` on the command line** | Highest. In the order provided, so the last wins | 
+
+```bash
+# Lowest: variable block default
+# Next: TF_VAR_<name> environment variable
+export TF_VAR_region="eu-west-1"
+
+# Higher: CLI flags (last one wins)
+terraform plan -var-file=base.tfvars -var-file=prod.tfvars -var 'region=eu-central-1'
+
+```
 
 > **ON THE EXAM:** Later sources override earlier ones. HCP Terraform workspace variables sit at the top level, alongside the command line.
 
@@ -75,6 +130,21 @@
 
 * So `-var-file=base.tfvars -var-file=prod.tfvars` layers production over base, which is the intended pattern.
 
+```hcl
+# terraform.tfvars
+instance_count = 6
+
+# zz-loadtest.auto.tfvars (loaded automatically and overrides terraform.tfvars)
+instance_count = 1
+
+```
+
+```bash
+# Layering base settings first, then environment overrides
+terraform plan -var-file=base.tfvars -var-file=prod.tfvars
+
+```
+
 > **ON THE EXAM:** Auto-loaded means loaded whether you wanted it to or not. That is convenient until a stray file is sitting in the directory.
 
 ## 6. Working an Example
@@ -87,6 +157,12 @@
 | `terraform.tfvars`, and `b.auto.tfvars` | `b.auto.tfvars`. Auto-loaded files rank higher | 
 | `a.auto.tfvars`, and `b.auto.tfvars` | `b.auto.tfvars`. Lexical order breaks the tie | 
 | `b.auto.tfvars`, and `-var` on the CLI | The command line. It beats every file | 
+
+```bash
+export TF_VAR_region="us-east-1"
+terraform plan -var 'region=eu-central-1'
+
+```
 
 > **ON THE EXAM:** Work upwards through the order and stop at the highest source present. There is never any merging or averaging.
 
@@ -102,6 +178,17 @@
 
 * `tfvars` files are ordinary text. Committing secrets to one is Module 1's mistake in a new file.
 
+```bash
+# Auto-loaded:
+#   terraform.tfvars
+#   terraform.tfvars.json
+#   override.auto.tfvars
+
+# NOT auto-loaded unless passed explicitly via -var-file:
+terraform plan -var-file=prod.tfvars
+
+```
+
 > **ON THE EXAM:** Naming a file `prod.tfvars` and expecting it to load is a common error. Only `terraform.tfvars` and `*.auto.tfvars` load themselves.
 
 ## 8. Where the Precedence Order Does Not Apply
@@ -115,6 +202,21 @@
 * To make a child module's input configurable, the root module declares its own variable and passes it through.
 
 * That pass-through is the normal pattern, and it is why root modules often look like a list of variables.
+
+```hcl
+variable "vpc_cidr" {
+  type    = string
+  default = "10.10.0.0/16"
+}
+
+module "network" {
+  source = "./modules/network"
+
+  # Child module variable gets its value here, not from TF_VAR_ or -var directly
+  cidr_block = var.vpc_cidr
+}
+
+```
 
 > **ON THE EXAM:** A `module` block argument is not ‘like’ setting a variable. It is the only way a child module variable ever gets a value.
 
@@ -130,6 +232,26 @@
 
 * Outputs are stored in state, which is why `terraform output` works without re-planning.
 
+```hcl
+output "vpc_id" {
+  description = "ID of the created VPC"
+  value       = module.network.vpc_id
+}
+
+output "db_endpoint" {
+  description = "Database connection endpoint"
+  value       = aws_db_instance.app.endpoint
+  sensitive   = true
+}
+
+```
+
+```bash
+terraform output
+terraform output -raw vpc_id
+
+```
+
 > **ON THE EXAM:** A module's outputs are its API. Anything not declared as an output is unreachable from outside, by design.
 
 ## 10. Local Values
@@ -144,6 +266,22 @@
 
 * Overuse hides things. A local defined far from where it is used is harder to follow, not easier.
 
+```hcl
+locals {
+  name_prefix = "${var.environment}-coriander"
+  common_tags = {
+    Environment = var.environment
+    ManagedBy   = "Terraform"
+  }
+}
+
+resource "aws_s3_bucket" "artifacts" {
+  bucket = "${local.name_prefix}-artifacts"
+  tags   = local.common_tags
+}
+
+```
+
 > **ON THE EXAM:** The block is `locals` plural; the reference is `local` singular. That inconsistency catches people writing configuration from memory.
 
 ## 11. Variable or Local?
@@ -155,6 +293,19 @@
 | It belongs in the module's interface | The same in every use of the module | 
 | It should be documented and typed | An implementation detail, not an interface | 
 | Settable from five different places | Settable from nowhere at all | 
+
+```hcl
+# Input variable: caller chooses the environment
+variable "env" {
+  type = string
+}
+
+# Local value: module computes a consistent naming prefix from var.env
+locals {
+  resource_prefix = "app-${var.env}"
+}
+
+```
 
 * **The Tiebreaker:** A variable with a default that nobody ever overrides is usually a local wearing the wrong block type.
 
@@ -180,6 +331,24 @@
 
 * `terraform output -raw` and `-json` reveal sensitive outputs deliberately, so scripts can use them.
 
+```hcl
+variable "api_token" {
+  type      = string
+  sensitive = true
+}
+
+output "derived_token_usage" {
+  value     = "token-configured-${var.api_token}"
+  sensitive = true
+}
+
+```
+
+```bash
+terraform output -json derived_token_usage
+
+```
+
 > **ON THE EXAM:** Third module in a row making the same point. `sensitive` controls display. Storage is a separate problem, solved in Module 13.
 
 ## 14. How Files Are Usually Organised
@@ -193,6 +362,12 @@
 * So splitting files changes nothing functionally. It is entirely for humans.
 
 * The one file that is special is `terraform.tfvars`, and the `.auto.tfvars` pattern.
+
+```bash
+ls -la *.tf *.tfvars
+terraform validate
+
+```
 
 > **ON THE EXAM:** Since filenames carry no meaning, a question about which file a block ‘must’ go in is almost always testing that fact.
 

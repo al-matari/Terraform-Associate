@@ -17,6 +17,11 @@
 | **Postcondition** | After the enclosing block is provisioned. **Blocks** | 
 | **Check block** | Last step of plan or apply. **Warns**, and continues | 
 
+```bash
+terraform validate
+terraform plan
+```
+
 > **ON THE EXAM:** Three halt the operation. The `check` block is the deliberate exception, and that is the distinction questions turn on.
 
 ## 2. Variable Validation
@@ -30,6 +35,18 @@
 * It is the first line of defence, catching a bad input before any provider is contacted.
 
 * It cannot see resource attributes, because no resources exist when variables are evaluated.
+
+```hcl
+variable "instance_port" {
+  type    = number
+  default = 8443
+
+  validation {
+    condition     = var.instance_port > 1024 && var.instance_port < 65535
+    error_message = "The instance_port must be an unprivileged port between 1025 and 65534."
+  }
+}
+```
 
 > **ON THE EXAM:** Validation runs earliest and therefore knows least. Anything requiring real infrastructure has to be a precondition instead.
 
@@ -45,6 +62,23 @@
 
 * The exam tests 1.12, so cross-object validation is available and the workaround is outdated.
 
+```hcl
+variable "enable_logging" {
+  type    = bool
+  default = false
+}
+
+variable "log_bucket_name" {
+  type    = string
+  default = ""
+
+  validation {
+    condition     = !var.enable_logging || length(trimspace(var.log_bucket_name)) > 0
+    error_message = "When enable_logging is true, log_bucket_name must be set to a non-empty bucket name."
+  }
+}
+```
+
 > **ON THE EXAM:** Older study material states flatly that validation cannot reference other variables. That was true, and it stopped being true in 1.9.
 
 ## 4. Writing the Error Message
@@ -58,6 +92,18 @@
 * That means the message can quote what was actually supplied, not just what was required.
 
 * A message reading `invalid value` wastes the mechanism entirely.
+
+```hcl
+variable "environment" {
+  type    = string
+  default = "dev"
+
+  validation {
+    condition     = contains(["dev", "stage", "prod"], var.environment)
+    error_message = "Received environment \"${var.environment}\"; set it to one of dev, stage, or prod."
+  }
+}
+```
 
 > **ON THE EXAM:** The condition catches the mistake. The message is what determines whether the person can fix it without asking you.
 
@@ -73,6 +119,25 @@
 
 * The classic use: checking a looked-up image, subnet or certificate is suitable before building on it.
 
+```hcl
+data "aws_ami" "arm_ubuntu" {
+  most_recent = true
+  owners      = ["099720109477"]
+}
+
+resource "aws_instance" "arm_worker" {
+  ami           = data.aws_ami.arm_ubuntu.id
+  instance_type = "t4g.small"
+
+  lifecycle {
+    precondition {
+      condition     = data.aws_ami.arm_ubuntu.architecture == "arm64"
+      error_message = "AMI ${data.aws_ami.arm_ubuntu.id} has architecture ${data.aws_ami.arm_ubuntu.architecture}; select an arm64 image."
+    }
+  }
+}
+```
+
 > **ON THE EXAM:** A precondition fails before anything is created, so nothing is left half-built. That is why it is preferable to a postcondition where either would work.
 
 ## 6. Postconditions
@@ -87,6 +152,19 @@
 
 * Useful on a data source too, asserting that what was read is fit to use.
 
+```hcl
+resource "aws_s3_bucket" "private_data" {
+  bucket = "coriander-private-data"
+
+  lifecycle {
+    postcondition {
+      condition     = self.bucket != ""
+      error_message = "Expected created bucket name to be non-empty, got \"${self.bucket}\"."
+    }
+  }
+}
+```
+
 > **ON THE EXAM:** `self` is the practical tell. If the condition must inspect the object itself, only a postcondition can see it.
 
 ## 7. Precondition or Postcondition?
@@ -98,6 +176,25 @@
 | Cannot use `self` | Can use `self` | 
 | Nothing is created if it fails | The object exists before it fails | 
 | Checks inputs and other objects | Checks the result | 
+
+```hcl
+# Precondition checks upstream assumptions before creation; postcondition checks self after creation
+resource "aws_vpc" "checked" {
+  cidr_block = "10.30.0.0/16"
+
+  lifecycle {
+    precondition {
+      condition     = cidrnetmask("10.30.0.0/16") == "255.255.0.0"
+      error_message = "Expected a /16 CIDR block."
+    }
+
+    postcondition {
+      condition     = self.cidr_block == "10.30.0.0/16"
+      error_message = "VPC CIDR ended up as ${self.cidr_block} instead of 10.30.0.0/16."
+    }
+  }
+}
+```
 
 * **The Tiebreaker:** Where both would work, prefer the precondition. Failing before creation is cheaper than failing after it.
 
@@ -113,6 +210,19 @@
 
 * **`check`:** a top-level block in the configuration, not nested in anything.
 
+```hcl
+output "service_endpoint" {
+  value = aws_instance.arm_worker.private_ip
+
+  lifecycle {
+    precondition {
+      condition     = aws_instance.arm_worker.private_ip != ""
+      error_message = "Service endpoint IP was empty before returning output."
+    }
+  }
+}
+```
+
 > **ON THE EXAM:** An output precondition is the natural place for a module to assert its own contract before returning a value.
 
 ## 9. `check` Blocks
@@ -126,6 +236,19 @@
 * That is how you assert about the running system rather than about configuration.
 
 * The typical example: fetch a health endpoint and assert it returns success.
+
+```hcl
+check "health_endpoint" {
+  data "http" "app_health" {
+    url = "https://app.example.com/healthz"
+  }
+
+  assert {
+    condition     = data.http.app_health.status_code == 200
+    error_message = "Health check returned HTTP ${data.http.app_health.status_code} instead of 200."
+  }
+}
+```
 
 > **ON THE EXAM:** A `check` runs after everything else, so it can see the finished result of the whole operation rather than one resource.
 
@@ -141,6 +264,11 @@
 
 * HCP Terraform builds continuous validation on `check` blocks, re-running them on a schedule (Module 23).
 
+```bash
+terraform plan
+terraform apply
+```
+
 > **ON THE EXAM:** If a scenario says the deployment must be stopped, a `check` block is the wrong answer no matter how well the condition fits.
 
 ## 11. What Ends Up in State
@@ -155,6 +283,11 @@
 
 * Check block results surface as warnings in output, and HCP Terraform tracks them over time.
 
+```bash
+terraform show
+terraform state list
+```
+
 > **ON THE EXAM:** The result is stored, the rule is not. A condition removed from configuration leaves no trace of what it once asserted.
 
 ## 12. Conditions Are Not Policy as Code
@@ -168,6 +301,12 @@
 * That separation is the whole point of governance (Module 23 covers it).
 
 * Use conditions for correctness. Use policy for enforcement across teams.
+
+```bash
+# Conditions live inside .tf configuration files; policy-as-code is enforced externally in pipelines/HCP Terraform
+terraform validate
+terraform plan -out=tfplan
+```
 
 > **ON THE EXAM:** A condition is a module author's assertion about their own code. A policy is an organisation's rule about everybody's code.
 
