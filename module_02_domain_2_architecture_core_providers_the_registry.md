@@ -378,7 +378,7 @@ terraform {
 * So every affected resource and data source must carry an explicit `provider` meta-argument.
 
 * More typing, and deliberately so. Ambiguity here is far more expensive than verbosity.
-
+https://claude.ai/chat/33669514-1847-4938-9fbd-2a20bb6c9d8d
 ```hcl
 terraform {
   required_providers {
@@ -421,6 +421,8 @@ resource "http_health_check" "service" {
 * **In-house providers** need not be published. Use a hostname on a domain you control, such as `terraform.example.com`.
 
 * Distribute them through a filesystem mirror or a private registry. The address needs a hostname; the hostname need not resolve.
+
+  https://claude.ai/chat/9732c86a-1b43-4c33-940f-0ee2977ac1d2
 
 ```hcl
 # Built-in provider data source (no declaration or download needed)
