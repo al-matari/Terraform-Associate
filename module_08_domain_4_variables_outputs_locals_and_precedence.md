@@ -49,30 +49,266 @@ variable "alert_email" {
 * `any` accepts anything, and is a decision to do no checking rather than a type.
 
 * Omit `type` entirely and Terraform accepts any value, which is the same as writing `any`.
+  
+---
+
+**Primitives**
 
 ```hcl
+variable "name" {
+  type    = string
+  default = "web-server"
+}
+
 variable "instance_count" {
   type    = number
   default = 2
 }
 
-variable "enabled" {
+variable "enable_monitoring" {
   type    = bool
   default = true
 }
 
+resource "aws_instance" "server" {
+  count         = var.instance_count          # number
+  ami           = data.aws_ami.ubuntu.id
+  instance_type = "t3.micro"
+  monitoring    = var.enable_monitoring       # bool
+
+  tags = {
+    Name = "${var.name}-${count.index}"       # string -> web-server-0, web-server-1
+  }
+}
+```
+
+---
+
+**Collections**
+
+**list**
+
+Ordered, duplicates allowed, accessed by index.
+
+```hcl
 variable "availability_zones" {
   type    = list(string)
   default = ["eu-central-1a", "eu-central-1b"]
 }
 
-variable "tags" {
-  type    = map(string)
-  default = {}
+resource "aws_instance" "server" {
+  count             = length(var.availability_zones)   # 2
+  ami               = data.aws_ami.ubuntu.id
+  instance_type     = "t3.micro"
+  availability_zone = var.availability_zones[count.index]
+  # server[0] -> eu-central-1a, server[1] -> eu-central-1b
 }
-
 ```
 
+**set**
+
+Unordered, no duplicates, no index access. Works directly with `for_each`.
+
+```hcl
+variable "environments" {
+  type    = set(string)
+  default = ["dev", "prod"]
+}
+
+resource "aws_s3_bucket" "env" {
+  for_each = var.environments             # a set works directly with for_each
+  bucket   = "my-org-data-${each.key}"    # each.key == each.value for sets
+}
+# aws_s3_bucket.env["dev"], aws_s3_bucket.env["prod"]
+```
+
+**map**
+
+Key to value, all values share one type.
+
+```hcl
+variable "instance_types" {
+  type = map(string)
+  default = {
+    dev  = "t3.micro"
+    prod = "t3.large"
+  }
+}
+
+resource "aws_instance" "env" {
+  for_each      = var.instance_types
+  ami           = data.aws_ami.ubuntu.id
+  instance_type = each.value              # t3.micro or t3.large
+
+  tags = {
+    Name = each.key                       # dev or prod
+  }
+}
+# aws_instance.env["dev"], aws_instance.env["prod"]
+```
+
+Single lookup without a loop: `var.instance_types["prod"]`.
+
+---
+
+**Structural**
+
+**object**
+
+Named attributes, each with its own type.
+
+```hcl
+variable "server_config" {
+  type = object({
+    name          = string
+    instance_type = string
+    disk_size_gb  = number
+    public        = bool
+  })
+  default = {
+    name          = "web"
+    instance_type = "t3.micro"
+    disk_size_gb  = 20
+    public        = true
+  }
+}
+
+resource "aws_instance" "web" {
+  ami                         = data.aws_ami.ubuntu.id
+  instance_type               = var.server_config.instance_type
+  associate_public_ip_address = var.server_config.public
+
+  root_block_device {
+    volume_size = var.server_config.disk_size_gb
+  }
+
+  tags = {
+    Name = var.server_config.name
+  }
+}
+```
+
+**tuple**
+
+Fixed length, each position has its own type.
+
+```hcl
+variable "server_tuple" {
+  type    = tuple([string, number, bool])
+  default = ["web", 20, true]
+}
+
+resource "aws_instance" "web" {
+  ami                         = data.aws_ami.ubuntu.id
+  instance_type               = "t3.micro"
+  associate_public_ip_address = var.server_tuple[2]   # bool
+
+  root_block_device {
+    volume_size = var.server_tuple[1]                 # number
+  }
+
+  tags = {
+    Name = var.server_tuple[0]                        # string
+  }
+}
+```
+
+Tuples are rare in practice. An `object` is more readable because you use names instead of positions.
+
+**map(object(...))**
+
+The most common real-world pattern: one entry per resource, each with its own settings.
+
+```hcl
+variable "servers" {
+  type = map(object({
+    instance_type = string
+    disk_size_gb  = number
+  }))
+  default = {
+    web = { instance_type = "t3.micro", disk_size_gb = 20 }
+    db  = { instance_type = "t3.large", disk_size_gb = 100 }
+  }
+}
+
+resource "aws_instance" "this" {
+  for_each      = var.servers
+  ami           = data.aws_ami.ubuntu.id
+  instance_type = each.value.instance_type
+
+  root_block_device {
+    volume_size = each.value.disk_size_gb
+  }
+
+  tags = {
+    Name = each.key
+  }
+}
+# aws_instance.this["web"], aws_instance.this["db"]
+```
+
+---
+
+**any**
+
+```hcl
+variable "tags" {
+  type = any
+  default = {
+    Project = "demo"
+    Owner   = "team-a"
+  }
+}
+
+resource "aws_instance" "server" {
+  ami           = data.aws_ami.ubuntu.id
+  instance_type = "t3.micro"
+  tags          = var.tags    # Terraform only checks the type here, at the point of use
+}
+```
+
+If you passed `tags = "text"`, the error would appear when the resource uses it, not at the variable. With `type = map(string)` it would be caught immediately at the variable.
+
+A middle ground is `list(any)` or `map(any)`: the container type is fixed, and only the element type is inferred.
+
+---
+
+**Type errors**
+
+```hcl
+variable "instance_count" {
+  type = number
+}
+```
+
+```bash
+terraform apply -var="instance_count=abc"
+# Error: Invalid value for input variable ... a number is required
+```
+
+Terraform converts simple cases automatically (`"2"` becomes `2`), but `"abc"` fails.
+
+---
+
+**Overriding values**
+
+On the command line:
+
+```bash
+terraform apply -var='instance_count=3'
+terraform apply -var='availability_zones=["eu-central-1a","eu-central-1c"]'
+terraform apply -var='server_config={name="api",instance_type="t3.small",disk_size_gb=50,public=false}'
+```
+
+In `terraform.tfvars`:
+
+```hcl
+instance_count     = 3
+availability_zones = ["eu-central-1a", "eu-central-1c"]
+servers = {
+  api = { instance_type = "t3.small", disk_size_gb = 40 }
+}
+```
 > **ON THE EXAM:** Terraform converts between primitives where it safely can, so the string `"5"` satisfies a `number` constraint.
 
 ## 3. Required Variables, and Automation
@@ -99,12 +335,14 @@ terraform apply -input=false -var 'alert_email=ops@example.com'
 
 | Source | Notes | 
 | ----- | ----- | 
-| **The `default` in the `variable` block** | The lowest of all. A fallback, nothing more | 
-| **Environment variables, `TF_VAR_name`** | Higher than a default, and lower than every file | 
-| **`terraform.tfvars`** | Auto-loaded if present | 
-| **`terraform.tfvars.json`** | Auto-loaded, and beats the non-JSON file | 
-| **`*.auto.tfvars` and `*.auto.tfvars.json`** | Auto-loaded, in lexical order of filename | 
-| **`-var` and `-var-file` on the command line** | Highest. In the order provided, so the last wins | 
+| 1 **The `default` in the `variable` block** | The lowest of all. A fallback, nothing more | 
+| 2 **Environment variables, `TF_VAR_name`** | Higher than a default, and lower than every file | 
+| 3 **`terraform.tfvars`** | Auto-loaded if present | 
+| 4 **`terraform.tfvars.json`** | Auto-loaded, and beats the non-JSON file | 
+| 5 **`*.auto.tfvars` and `*.auto.tfvars.json`** | Auto-loaded, in lexical order of filename  (alphabetical, last wins)| 
+| 6 **`-var` and `-var-file` on the command line** | Highest. In the order provided, so the last wins | 
+
+If no value comes from any of these, Terraform prompts interactively. It is not a source with a priority, only a last resort when nothing else provides a value.
 
 ```bash
 # Lowest: variable block default
@@ -115,7 +353,6 @@ export TF_VAR_region="eu-west-1"
 terraform plan -var-file=base.tfvars -var-file=prod.tfvars -var 'region=eu-central-1'
 
 ```
-
 > **ON THE EXAM:** Later sources override earlier ones. HCP Terraform workspace variables sit at the top level, alongside the command line.
 
 ## 5. Three Traps in That Order
