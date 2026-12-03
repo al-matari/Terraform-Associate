@@ -67,21 +67,322 @@ output "bucket_details" {
 
 ## 3. The Four Things Terraform Can Do to a Resource
 
-| Action | When Terraform Chooses It | 
-| ----- | ----- | 
-| **Create** | It is in configuration and has no binding in state | 
-| **Update in place** | An argument changed, and the provider can change it live | 
-| **Replace** | An argument changed that the provider cannot change live | 
-| **Destroy** | It has a binding in state and is no longer in configuration | 
-| **No action** | Configuration, state and reality all agree | 
+| Action | Symbol | When Terraform Chooses It |
+|---|---|---|
+| **Create** | `+` | It is in configuration and has no binding in state |
+| **Update in place** | `~` | An argument changed, and the provider can change it live |
+| **Replace** | `-/+` | An argument changed that the provider cannot change live (*forces replacement*) |
+| **Replace (create first)** | `+/-` | Like Replace, but with `create_before_destroy = true` |
+| **Destroy** | `-` | It has a binding in state and is no longer in configuration |
+| **No action** | (none) | Configuration, state and reality all agree |
+| **Read** | `<=` | A data source is read |
+| **Move** | text line | The address in state changes, the real resource stays untouched |
+| **Import** | text line | An existing resource is bound to an address |
+| **Forget** | text line | The resource is removed from state but not destroyed |
+| **Forced Replace** | `-/+` | Replace forced via `-replace` |
 
-```text
-# Plan legend symbols for the actions above:
-  + create
-  ~ update in place
--/+ destroy and then create replacement
-  - destroy
+**Plan legend**
+
 ```
++     create
+~     update in place
+-     destroy
+-/+   destroy, then create
++/-   create, then destroy
+<=    read (data source)
+```
+
+---
+
+**What happens if you rename the local name?**
+
+```hcl
+# before
+resource "aws_instance" "web" { ... }
+
+# after
+resource "aws_instance" "app" { ... }
+```
+
+Terraform identifies a resource by its **address** (`aws_instance.web`), not by its properties. The address is the key in the state file. If you change the label, Terraform sees:
+
+- `aws_instance.web` has a binding in state but is **no longer** in configuration → **Destroy** (`-`)
+- `aws_instance.app` is in configuration but has **no** binding in state → **Create** (`+`)
+
+The plan shows two separate actions (`-` and `+`), not a single `-/+` replace. The real resource (e.g. the EC2 instance) would be destroyed and recreated even though nothing about it changed. That can mean data loss, downtime and new IDs/IPs.
+
+Fix this with a `moved` block or `terraform state mv` (see action 8, Move).
+
+---
+
+**1. Create `+`**
+
+```hcl
+resource "aws_s3_bucket" "logs" {
+  bucket = "my-company-logs"
+}
+```
+
+```
+# aws_s3_bucket.logs will be created
++ resource "aws_s3_bucket" "logs" {
+    + bucket = "my-company-logs"
+    ...
+  }
+Plan: 1 to add, 0 to change, 0 to destroy.
+```
+
+**2. Update in place `~`**
+
+```hcl
+resource "aws_instance" "web" {
+  ami           = "ami-0abc"
+  instance_type = "t3.micro"
+
+  tags = {
+    Name = "web"
+    Env  = "prod"   # newly added
+  }
+}
+```
+
+```
+~ resource "aws_instance" "web" {
+    ~ tags = {
+        + "Env"  = "prod"
+          "Name" = "web"
+      }
+  }
+Plan: 0 to add, 1 to change, 0 to destroy.
+```
+
+**3. Replace `-/+`**
+
+```hcl
+resource "aws_instance" "web" {
+  ami           = "ami-0NEW"   # previously ami-0abc
+  instance_type = "t3.micro"
+}
+```
+
+```
+-/+ resource "aws_instance" "web" {
+      ~ ami = "ami-0abc" -> "ami-0NEW" # forces replacement
+      ~ id  = "i-123" -> (known after apply)
+    }
+Plan: 1 to add, 0 to change, 1 to destroy.
+```
+
+**4. Replace, create first `+/-`**
+
+```hcl
+resource "aws_instance" "web" {
+  ami           = "ami-0NEW"
+  instance_type = "t3.micro"
+
+  lifecycle {
+    create_before_destroy = true
+  }
+}
+```
+
+```
++/- resource "aws_instance" "web" {
+      ~ ami = "ami-0abc" -> "ami-0NEW" # forces replacement
+    }
+```
+
+Useful for zero downtime. Caution: unique names (e.g. bucket names) can collide, because old and new resource briefly exist at the same time.
+
+**5. Destroy `-`**
+
+You remove the block from configuration:
+
+```hcl
+# resource "aws_s3_bucket" "logs" { ... }   <- deleted
+```
+
+```
+- resource "aws_s3_bucket" "logs" {
+    - bucket = "my-company-logs" -> null
+  }
+Plan: 0 to add, 0 to change, 1 to destroy.
+```
+
+Or destroy everything: `terraform destroy`. A single resource: `terraform destroy -target=aws_s3_bucket.logs`.
+
+**6. No action**
+
+```hcl
+resource "aws_s3_bucket" "logs" {
+  bucket = "my-company-logs"   # unchanged
+}
+```
+
+```
+No changes. Your infrastructure matches the configuration.
+```
+
+**7. Read `<=`**
+
+```hcl
+data "aws_ami" "ubuntu" {
+  most_recent = true
+  owners      = ["099720109477"]
+
+  filter {
+    name   = "name"
+    values = ["ubuntu/images/hvm-ssd/ubuntu-*-24.04-amd64-server-*"]
+  }
+}
+
+resource "aws_instance" "web" {
+  ami           = data.aws_ami.ubuntu.id
+  instance_type = "t3.micro"
+}
+```
+
+```
+ <= data "aws_ami" "ubuntu" {
+      ...
+    }
+```
+
+Normally the data source is read during plan and does not appear as an action. `<=` appears when its arguments depend on values that are not yet known, so reading is only possible during apply.
+
+**8. Move**
+
+```hcl
+resource "aws_instance" "app" {   # previously: "web"
+  ami           = "ami-0abc"
+  instance_type = "t3.micro"
+}
+
+moved {
+  from = aws_instance.web
+  to   = aws_instance.app
+}
+```
+
+```
+# aws_instance.web has moved to aws_instance.app
+  resource "aws_instance" "app" { ... }
+Plan: 0 to add, 0 to change, 0 to destroy.
+```
+
+Also works for module refactoring:
+
+```hcl
+moved {
+  from = aws_instance.app
+  to   = module.compute.aws_instance.app
+}
+```
+
+Imperative alternative:
+
+```bash
+terraform state mv aws_instance.web aws_instance.app
+```
+
+The `moved` block is declarative, documented in code, and applies automatically for teammates and CI (Terraform 1.1+). `state mv` is a manual step that anyone with state access would have to run separately.
+
+**9. Import**
+
+```hcl
+import {
+  to = aws_s3_bucket.legacy
+  id = "bucket-that-already-exists"
+}
+
+resource "aws_s3_bucket" "legacy" {
+  bucket = "bucket-that-already-exists"
+}
+```
+
+```
+# aws_s3_bucket.legacy will be imported
+  resource "aws_s3_bucket" "legacy" { ... }
+Plan: 1 to import, 0 to add, 0 to change, 0 to destroy.
+```
+
+Generate the configuration automatically:
+
+```bash
+terraform plan -generate-config-out=generated.tf
+```
+
+Imperative alternative:
+
+```bash
+terraform import aws_s3_bucket.legacy bucket-that-already-exists
+```
+
+`import` blocks require Terraform 1.5+.
+
+**10. Forget (remove from state)**
+
+```hcl
+removed {
+  from = aws_s3_bucket.logs
+
+  lifecycle {
+    destroy = false
+  }
+}
+```
+
+```
+# aws_s3_bucket.logs will no longer be managed by Terraform, but will not be destroyed
+Plan: 0 to add, 0 to change, 0 to destroy.
+```
+
+The resource block must be removed from configuration for this to work. Requires Terraform 1.7+. Imperative alternative:
+
+```bash
+terraform state rm aws_s3_bucket.logs
+```
+
+**11. Forced Replace**
+
+```bash
+terraform apply -replace="aws_instance.web"
+```
+
+```
+-/+ resource "aws_instance" "web" {
+      # (replaced by -replace flag)
+    }
+```
+
+This replaces the deprecated `terraform taint aws_instance.web`.
+
+---
+
+**Lifecycle rules that influence actions**
+
+```hcl
+resource "aws_db_instance" "main" {
+  # ...
+
+  lifecycle {
+    prevent_destroy       = true             # plan fails with an error on destroy/replace
+    create_before_destroy = true             # replace becomes +/-
+    ignore_changes        = [tags, password] # these changes trigger no action
+    replace_triggered_by  = [aws_security_group.db.id] # forces replace when the reference changes
+  }
+}
+```
+
+**Other triggers**
+
+- **Drift (refresh):** If reality changed outside Terraform, Terraform detects it during refresh. Depending on the configuration, this leads to an update or a replace to restore the desired state.
+- **`prevent_destroy`:** Not an action itself. It blocks destroy and replace and makes the plan fail.
+- **`ignore_changes`:** Changes to the listed arguments do not cause update or replace.
+
+---
+
+**Key takeaway:** Move, Import and Forget only change the mapping between an address and a real resource in state, never the resource itself. That makes them the safe tools for refactoring.
 
 > **ON THE EXAM:** The provider decides which attributes force replacement, not Terraform. That is why the same change is trivial on one resource type and destructive on another.
 
