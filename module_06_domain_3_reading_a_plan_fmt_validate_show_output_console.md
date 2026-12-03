@@ -18,13 +18,23 @@
 | **`-/+`** | Replace. Destroyed, then recreated |
 | **`<=`** | Read. A data source will be read during apply, not at plan time |
 
-```hcl
-# Example plan action symbols in output:
-#   + aws_s3_bucket.logs        -> create
-#   - aws_security_group.old    -> destroy
-#   ~ aws_instance.web          -> update in-place
-#  -/+ aws_db_instance.primary  -> replace (destroy and recreate)
-#  <= data.aws_ami.latest       -> read during apply
+```text
+Terraform will perform the following actions:
+
+  # data.aws_ami.ubuntu will be read during apply
+ <= data "aws_ami" "ubuntu" { ... }
+
+  # aws_instance.web will be updated in-place
+  ~ resource "aws_instance" "web" { ... }
+
+  # aws_s3_bucket.logs will be created
+  + resource "aws_s3_bucket" "logs" { ... }
+
+  # aws_security_group.legacy will be destroyed
+  - resource "aws_security_group" "legacy" { ... }
+
+  # aws_db_instance.primary must be replaced
+-/+ resource "aws_db_instance" "primary" { ... }
 ```
 
 > **ON THE EXAM:** The gap between `~` and `-/+` is the difference between a config change and an outage. Read that symbol before anything else.
@@ -42,13 +52,30 @@
 * Changed values are shown as `old -> new`, so you can see exactly what moved.
 
 ```hcl
-# Typical plan block excerpt showing replacement and unknown values:
-#   # aws_db_instance.primary must be replaced
-#   -/+ resource "aws_db_instance" "primary" {
-#         ~ engine_version = "15.4" -> "16.1" # forces replacement
-#         ~ id             = "db-abc123" -> (known after apply)
-#         ~ instance_class = "db.t3.small" -> "db.t3.medium"
-#       }
+# Example: Changing an immutable attribute (availability_zone) triggers replacement
+resource "aws_instance" "app" {
+  ami               = "ami-0c55b159cbfafe1f0"
+  instance_type     = "t3.medium"
+  availability_zone = "eu-central-1b" # Changed from eu-central-1a
+}
+```
+
+```text
+  # aws_instance.app must be replaced
+-/+ resource "aws_instance" "app" {
+      ~ arn               = "arn:aws:ec2:eu-central-1:123456789012:instance/i-0abc123" -> (known after apply)
+      ~ availability_zone = "eu-central-1a" -> "eu-central-1b" # forces replacement
+      ~ id                = "i-0abc123" -> (known after apply)
+        instance_type     = "t3.medium"
+        # (12 unchanged attributes hidden)
+    }
+
+  # aws_eip.old_ip will be destroyed
+  # (because aws_eip.old_ip is not in configuration)
+  - resource "aws_eip" "old_ip" {
+      - id        = "eipalloc-0987654321" -> null
+      - public_ip = "203.0.113.42" -> null
+    }
 ```
 
 > **ON THE EXAM:** When a plan surprises you, find the line marked `forces replacement`. It names the single attribute responsible.
@@ -65,11 +92,50 @@
 
 * Reading the count first, then the drift note, then the blocks, is a habit worth forming.
 
-```bash
-terraform plan
+```text
+Note: Objects have changed outside of Terraform
 
-# Summary line format:
-# Plan: 1 to add, 2 to change, 0 to destroy.
+Terraform detected the following changes made outside of Terraform since the
+last "terraform apply" which may have affected this plan:
+
+  # aws_security_group.web has changed
+  ~ resource "aws_security_group" "web" {
+        id   = "sg-0123456789abcdef0"
+        name = "web-sg"
+      ~ tags = {
+          + "ManualHotfix" = "true"
+        }
+    }
+
+Unless you have made equivalent changes to your configuration, or ignored the
+relevant attributes using ignore_changes, the following plan may include
+actions to undo or respond to these changes.
+
+─────────────────────────────────────────────────────────────────────────────
+
+Terraform used the selected providers to generate the following execution
+plan. Resource actions are indicated with the following symbols:
+  ~ update in-place
+
+Terraform will perform the following actions:
+
+  # aws_security_group.web will be updated in-place
+  ~ resource "aws_security_group" "web" {
+        id   = "sg-0123456789abcdef0"
+      ~ tags = {
+          - "ManualHotfix" = "true" -> null
+        }
+    }
+
+Plan: 0 to add, 1 to change, 0 to destroy.
+```
+
+```text
+# When configuration, state, and reality all match:
+No changes. Your infrastructure matches the configuration.
+
+Terraform has compared your real infrastructure against your configuration
+and found no differences, so no changes are needed.
 ```
 
 > **ON THE EXAM:** A plan with zero changes and a long drift section is not a quiet plan. Somebody has been editing your infrastructure.
@@ -86,9 +152,35 @@ terraform plan
 
 * Works well as a pre-commit hook, which is where HashiCorp suggests putting it.
 
+```hcl
+# Before running `terraform fmt` (misaligned equals, inconsistent indentation)
+resource "aws_s3_bucket" "example" {
+bucket = "my-tf-test-bucket"
+  acl    = "private"
+
+    tags = {
+      Name = "My bucket"
+    Environment = "Dev"
+  }
+}
+```
+
 ```bash
-terraform fmt
-terraform fmt -recursive
+$ terraform fmt
+main.tf
+```
+
+```hcl
+# After running `terraform fmt` (canonical two-space indent, aligned equals)
+resource "aws_s3_bucket" "example" {
+  bucket = "my-tf-test-bucket"
+  acl    = "private"
+
+  tags = {
+    Name        = "My bucket"
+    Environment = "Dev"
+  }
+}
 ```
 
 > **ON THE EXAM:** It is a formatter, not a linter. It never tells you your configuration is wrong, only that it is untidy.
@@ -104,9 +196,19 @@ terraform fmt -recursive
 | **`-write=false`** | Do not overwrite files. Implied by `-check` |
 
 ```bash
-terraform fmt -check -recursive
-terraform fmt -diff -check
-terraform fmt -list=false -write=false
+# Preview formatting changes across all subdirectories without modifying files
+$ terraform fmt -check -diff -recursive
+modules/network/main.tf
+--- old/modules/network/main.tf
++++ new/modules/network/main.tf
+@@ -1,4 +1,4 @@
+ resource "aws_vpc" "main" {
+-cidr_block = "10.0.0.0/16"
++  cidr_block = "10.0.0.0/16"
+ }
+
+$ echo $?
+3
 ```
 
 > **ON THE EXAM:** `-check` plus `-recursive` is the pipeline combination. It fails the build rather than quietly rewriting the repository.
@@ -124,8 +226,16 @@ terraform fmt -list=false -write=false
 * This is why a `fmt` check can start failing on a repository nobody has touched.
 
 ```bash
-terraform version
-terraform fmt -recursive
+# Routine upgrade workflow after bumping the Terraform CLI version
+$ terraform version
+Terraform v1.10.0
+
+$ terraform fmt -recursive
+main.tf
+modules/vpc/variables.tf
+
+$ git diff
+# Review minor spacing/alignment adjustments introduced by the newer CLI
 ```
 
 > **ON THE EXAM:** A formatting check that fails after a CLI upgrade is expected behaviour, not a broken pipeline.
@@ -142,9 +252,35 @@ terraform fmt -recursive
 
 * Primarily useful for reusable modules, and safe to run automatically on save or in CI.
 
+```hcl
+# main.tf containing an unsupported argument and a broken reference
+resource "aws_instance" "web" {
+  ami           = "ami-0c55b159cbfafe1f0"
+  instance_type = "t3.micro"
+  invalid_arg   = true
+  subnet_id     = aws_subnet.non_existent.id
+}
+```
+
 ```bash
-terraform validate
-terraform validate -json
+$ terraform validate
+╷
+│ Error: Unsupported argument
+│
+│   on main.tf line 4, in resource "aws_instance" "web":
+│    4:   invalid_arg   = true
+│
+│ An argument named "invalid_arg" is not expected here.
+╵
+╷
+│ Error: Reference to undeclared resource
+│
+│   on main.tf line 5, in resource "aws_instance" "web":
+│    5:   subnet_id     = aws_subnet.non_existent.id
+│
+│ A managed resource "aws_subnet" "non_existent" has not been declared in the
+│ root module.
+╵
 ```
 
 > **ON THE EXAM:** Validate answers ‘is this configuration coherent?’ It never answers ‘will this work against my cloud account?’.
@@ -160,11 +296,15 @@ terraform validate -json
 | Fast, offline, safe on every save | Slower, and the only real answer |
 
 ```bash
-# Fast offline check (no credentials or remote state)
-terraform validate
+# Validating a module offline without AWS credentials or .tfvars files
+$ unset AWS_ACCESS_KEY_ID AWS_SECRET_ACCESS_KEY
+$ terraform validate
+Success! The configuration is valid.
 
-# Live preview against state and provider APIs
-terraform plan
+# Running plan without credentials or required variables fails immediately
+$ terraform plan
+╷
+│ Error: No valid credential sources found
 ```
 
 * **The Tiebreaker:** A green `validate` means the code is shaped correctly. It says nothing about whether the change is safe or will succeed.
@@ -182,8 +322,22 @@ terraform plan
 * `-json` gives machine-readable output for a pipeline to parse.
 
 ```bash
-terraform init -backend=false
-terraform validate -json
+# Standard CI sequence for validating modules without backend access
+$ terraform init -backend=false
+Initializing the backend...
+Initializing provider plugins...
+- Finding hashicorp/aws versions matching "~> 5.0"...
+- Installing hashicorp/aws v5.80.0...
+Terraform has been successfully initialized!
+
+$ terraform validate -json
+{
+  "format_version": "1.0",
+  "valid": true,
+  "error_count": 0,
+  "warning_count": 0,
+  "diagnostics": []
+}
 ```
 
 > **ON THE EXAM:** Validate needs `init` but not a backend. That combination is exactly what a module's CI pipeline wants.
@@ -201,15 +355,22 @@ terraform validate -json
 * Reading the raw state file yourself is not supported. The format is internal and may change.
 
 ```bash
-# Inspect current state
-terraform show
+# 1. Inspect current state in human-readable form
+$ terraform show
+# aws_instance.web:
+resource "aws_instance" "web" {
+    ami           = "ami-0c55b159cbfafe1f0"
+    id            = "i-0abc123def456"
+    instance_type = "t3.micro"
+    public_ip     = "54.194.22.10"
+}
 
-# Inspect a saved plan file
-terraform plan -out=tfplan
-terraform show tfplan
+# 2. Save a binary plan file and inspect it later (or in a separate CI review job)
+$ terraform plan -out=tfplan.binary
+$ terraform show tfplan.binary
 
-# Machine-readable JSON output
-terraform show -json tfplan
+# 3. Export a plan or state as JSON for policy engines (e.g., OPA / Sentinel)
+$ terraform show -json tfplan.binary > tfplan.json
 ```
 
 > **ON THE EXAM:** `show` is the supported interface to state and to plan files. It is the answer whenever a question involves inspecting either.
@@ -228,16 +389,44 @@ terraform show -json tfplan
 
 ```hcl
 output "lb_hostname" {
-  description = "Public DNS name of the load balancer"
-  value       = "app-lb-123456.eu-central-1.elb.amazonaws.com"
+  value = aws_lb.main.dns_name
+}
+
+output "db_password" {
+  value     = random_password.db.result
+  sensitive = true
 }
 ```
 
 ```bash
-terraform output
-terraform output lb_hostname
-terraform output -raw lb_hostname
-terraform output -json
+# Print all root outputs (sensitive values are redacted)
+$ terraform output
+db_password = <sensitive>
+lb_hostname = "prod-alb-123456.eu-central-1.elb.amazonaws.com"
+
+# Single output includes quotes by default
+$ terraform output lb_hostname
+"prod-alb-123456.eu-central-1.elb.amazonaws.com"
+
+# Use -raw in shell scripts to omit quotes (also reveals sensitive values!)
+$ LB_HOST=$(terraform output -raw lb_hostname)
+$ echo "Checking http://$LB_HOST/health"
+Checking http://prod-alb-123456.eu-central-1.elb.amazonaws.com/health
+
+# Machine-readable JSON output for automation
+$ terraform output -json
+{
+  "db_password": {
+    "sensitive": true,
+    "type": "string",
+    "value": "s3cr3tP@ssw0rd!"
+  },
+  "lb_hostname": {
+    "sensitive": false,
+    "type": "string",
+    "value": "prod-alb-123456.eu-central-1.elb.amazonaws.com"
+  }
+}
 ```
 
 > **ON THE EXAM:** Outputs come from state, so a value cannot appear until it has been applied. `-raw` exists for scripts; `-json` for tooling.
@@ -255,15 +444,34 @@ terraform output -json
 * It also tells you when a newer Terraform release is available.
 
 ```bash
-# Evaluate expressions interactively (reads state and config)
-echo 'upper("hello")' | terraform console
-terraform console
+# Interactive expression evaluation against configuration and state
+$ terraform console
+> cidrsubnet("10.0.0.0/16", 8, 2)
+"10.0.2.0/24"
+> aws_instance.web.public_ip
+"54.194.22.10"
+> exit
 
-# Emit dependency graph in DOT format
-terraform graph
+# Non-interactive single expression check via pipe
+$ echo 'upper("eu-central-1")' | terraform console
+"EU-CENTRAL-1"
+
+# Emit dependency graph in DOT format and render with Graphviz
+$ terraform graph
+digraph {
+  compound = "true"
+  newrank = "true"
+  subgraph "root" {
+    "[root] aws_instance.web (expand)" -> "[root] aws_subnet.public (expand)"
+  }
+}
+$ terraform graph | dot -Tsvg > graph.svg
 
 # Check CLI and provider versions
-terraform version
+$ terraform version
+Terraform v1.10.0
+on linux_amd64
++ provider registry.terraform.io/hashicorp/aws v5.80.0
 ```
 
 > **ON THE EXAM:** `console` reads state, so it can evaluate expressions against real values rather than hypothetical ones.
