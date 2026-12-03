@@ -454,6 +454,59 @@ module "network" {
 }
 
 ```
+```
+.
+├── main.tf              # root
+├── variables.tf         # root
+├── terraform.tfvars     # root
+└── modules/
+    └── server/
+        ├── main.tf
+        └── variables.tf
+```
+**The precedence order applies to root module variables only. A child module's variables are set solely by the arguments in its `module` block.**
+
+```hcl
+# modules/server/variables.tf (child)
+variable "instance_type" { default = "t3.micro" }
+variable "name"          {}   # no default -> required in the module block
+
+# variables.tf (root)
+variable "server_instance_type" { default = "t3.small" }
+
+# main.tf (root)
+module "server" {
+  source        = "./modules/server"
+  name          = "web"
+  instance_type = var.server_instance_type   # pass-through
+}
+
+# terraform.tfvars (root)
+server_instance_type = "t3.large"
+```
+
+```bash
+# Works: sets the ROOT variable, which is passed on
+terraform apply -var="server_instance_type=t3.xlarge"
+export TF_VAR_server_instance_type="t3.xlarge"
+
+# Does NOT work: the child's variable is not a root variable
+terraform apply -var="instance_type=t3.xlarge"   # Error: undeclared variable
+export TF_VAR_instance_type="t3.xlarge"          # silently ignored
+```
+
+**Value flow**
+
+```
+tfvars / -var / TF_VAR_  ->  root var.server_instance_type  ->  module block  ->  child var.instance_type
+(precedence applies)                                         (only way in)
+```
+
+**Notes**
+
+- Child `default` is used only if the `module` block omits that argument.
+- A child variable without a default must be passed, or `plan` fails with "Missing required argument".
+- Pass-through is the normal pattern, which is why root modules often look like a list of variables.
 
 > **ON THE EXAM:** A `module` block argument is not ‘like’ setting a variable. It is the only way a child module variable ever gets a value.
 
