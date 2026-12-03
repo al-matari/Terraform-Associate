@@ -21,14 +21,12 @@
 * Two resources in one module cannot share a type and name. That pair must be unique.
 
 ```hcl
-# Resource address: aws_instance.app_server
-resource "aws_instance" "app_server" {
+# Resource type: aws_instance (provider: aws)
+# Local name:    web_server
+# Address:       aws_instance.web_server
+resource "aws_instance" "web_server" {
   ami           = "ami-0c55b159cbfafe1f0"
   instance_type = "t3.micro"
-
-  tags = {
-    Name = "app-server"
-  }
 }
 ```
 
@@ -45,15 +43,24 @@ resource "aws_instance" "app_server" {
 | Changing one may update or replace | Referenced by other resources | 
 
 ```hcl
-resource "aws_vpc" "main" {
-  # Argument supplied in configuration
-  cidr_block = "10.0.0.0/16"
+resource "aws_s3_bucket" "logs" {
+  # ARGUMENTS (supplied by you)
+  bucket        = "my-app-logs-bucket-2026"
+  force_destroy = true
 }
 
-output "vpc_id" {
-  # Computed attribute populated by the provider after creation
-  value = aws_vpc.main.id
+output "bucket_details" {
+  # ATTRIBUTES (exported by the resource, including computed ones)
+  value = {
+    name = aws_s3_bucket.logs.bucket # Reflects your input argument
+    arn  = aws_s3_bucket.logs.arn    # Computed attribute (known after apply)
+  }
 }
+```
+
+```text
+# What Terraform shows during `terraform plan` for computed attributes:
+  + arn = (known after apply)
 ```
 
 * **The Tiebreaker:** `(known after apply)` in a plan means a computed attribute. The provider decides it, so Terraform genuinely cannot say in advance.
@@ -68,9 +75,12 @@ output "vpc_id" {
 | **Destroy** | It has a binding in state and is no longer in configuration | 
 | **No action** | Configuration, state and reality all agree | 
 
-```bash
-terraform plan
-terraform apply
+```text
+# Plan legend symbols for the actions above:
+  + create
+  ~ update in place
+-/+ destroy and then create replacement
+  - destroy
 ```
 
 > **ON THE EXAM:** The provider decides which attributes force replacement, not Terraform. That is why the same change is trivial on one resource type and destructive on another.
@@ -88,10 +98,12 @@ terraform apply
 * A data source creates nothing and destroys nothing. It appears in state only as a cached read.
 
 ```hcl
-# Data source address: data.aws_ami.ubuntu
+# Data source type: aws_ami
+# Local name:       ubuntu
+# Address:          data.aws_ami.ubuntu
 data "aws_ami" "ubuntu" {
   most_recent = true
-  owners      = ["099720109477"]
+  owners      = ["099720109477"] # Canonical
 
   filter {
     name   = "name"
@@ -113,17 +125,17 @@ data "aws_ami" "ubuntu" {
 | It appears in state as a binding | Destroying the config leaves it untouched | 
 
 ```hcl
-# Reads an existing VPC managed elsewhere (survives if this config is destroyed)
+# Platform team owns this VPC -> use a data source
 data "aws_vpc" "shared" {
   tags = {
     Name = "shared-platform-vpc"
   }
 }
 
-# Creates a subnet owned by this configuration
-resource "aws_subnet" "workload" {
-  vpc_id     = data.aws_vpc.shared.id
-  cidr_block = "10.20.1.0/24"
+# Our team owns this security group -> use a resource
+resource "aws_security_group" "app_sg" {
+  name   = "app-tier-sg"
+  vpc_id = data.aws_vpc.shared.id
 }
 ```
 
@@ -142,19 +154,26 @@ resource "aws_subnet" "workload" {
 * Terraform says so in the plan: `will be read during apply`, with the reason in brackets.
 
 ```hcl
-resource "aws_vpc" "app" {
-  cidr_block = "10.50.0.0/16"
+resource "aws_subnet" "app" {
+  vpc_id     = data.aws_vpc.shared.id
+  cidr_block = "10.0.1.0/24"
 }
 
-# Read may defer to apply if aws_vpc.app is being created/changed
+# Because aws_subnet.app is being created in this plan, its ID is unknown.
+# Terraform defers reading this data source until apply.
 data "aws_subnet" "selected" {
-  vpc_id = aws_vpc.app.id
-
-  filter {
-    name   = "cidr-block"
-    values = ["10.50.1.0/24"]
-  }
+  id = aws_subnet.app.id
 }
+```
+
+```text
+# Output from `terraform plan`:
+  # data.aws_subnet.selected will be read during apply
+  # (depends on a resource or a module with changes pending)
+ <= data "aws_subnet" "selected" {
+      + id   = (known after apply)
+      + cidr = (known after apply)
+    }
 ```
 
 > **ON THE EXAM:** A deferred read is contagious. Anything referencing that data source becomes unknown at plan time too.
@@ -172,19 +191,22 @@ data "aws_subnet" "selected" {
 * Prefer an implicit dependency through an attribute reference. Reserve `depends_on` for what references cannot express.
 
 ```hcl
-# Preferred: implicit dependency via attribute reference
-data "aws_subnet" "from_ref" {
-  vpc_id = aws_vpc.app.id
+# ANTI-PATTERN: Explicit depends_on forces deferred read whenever bucket changes
+data "aws_iam_policy_document" "bad_example" {
+  depends_on = [aws_s3_bucket.logs]
+
+  statement {
+    actions   = ["s3:GetObject"]
+    resources = ["arn:aws:s3:::my-app-logs-bucket-2026/*"]
+  }
 }
 
-# Avoid when a direct reference works: explicit depends_on defers read if dependency changes
-data "aws_subnet" "from_depends_on" {
-  filter {
-    name   = "vpc-id"
-    values = ["vpc-12345678"]
+# BEST PRACTICE: Implicit dependency via attribute reference keeps plan clear
+data "aws_iam_policy_document" "good_example" {
+  statement {
+    actions   = ["s3:GetObject"]
+    resources = ["${aws_s3_bucket.logs.arn}/*"]
   }
-
-  depends_on = [aws_vpc.app]
 }
 ```
 
@@ -203,19 +225,20 @@ data "aws_subnet" "from_depends_on" {
 * Destroy runs the graph in reverse, using the dependency metadata state retains, as in Module 4.
 
 ```hcl
-resource "aws_security_group" "app_sg" {
-  name = "app-sg"
+resource "aws_vpc" "main" {
+  cidr_block = "10.0.0.0/16"
 }
 
-# Implicit dependency on aws_security_group.app_sg via attribute reference
-resource "aws_security_group_rule" "allow_https" {
-  type              = "ingress"
-  from_port         = 443
-  to_port           = 443
-  protocol          = "tcp"
-  cidr_blocks       = ["0.0.0.0/0"]
-  security_group_id = aws_security_group.app_sg.id
+resource "aws_subnet" "public" {
+  # Implicit dependency: Terraform knows aws_vpc.main must be created first
+  vpc_id     = aws_vpc.main.id
+  cidr_block = "10.0.1.0/24"
 }
+```
+
+```bash
+# Visualize the generated dependency graph in DOT format:
+terraform graph
 ```
 
 > **ON THE EXAM:** A reference is not just a way to read a value. It is how you tell Terraform that one thing must exist before another.
@@ -232,19 +255,17 @@ resource "aws_security_group_rule" "allow_https" {
 | **The current workspace name** | `terraform.workspace` | 
 
 ```hcl
-locals {
-  common_tags = {
-    Environment = terraform.workspace
-  }
-}
+resource "aws_instance" "web" {
+  ami           = data.aws_ami.ubuntu.id       # Data source attribute
+  instance_type = var.instance_type            # Input variable
+  subnet_id     = module.network.public_subnet # Child module output
 
-output "example_summary" {
-  value = {
-    ami       = data.aws_ami.ubuntu.id
-    vpc_id    = module.network.vpc_id
-    tags      = local.common_tags
-    workspace = terraform.workspace
-  }
+  tags = merge(
+    local.common_tags,                         # Local value
+    {
+      Name = "web-${terraform.workspace}"      # Current workspace name
+    }
+  )
 }
 ```
 
@@ -263,15 +284,28 @@ output "example_summary" {
 * The same syntax is used by `-target`, by the state commands, and by `moved` and `import` blocks.
 
 ```hcl
-# count instance address: aws_instance.worker[0]
-# for_each instance address: aws_subnet.tier["app"]
-# module resource instance address: module.network.aws_vpc.main
+# 1. Addressed by index (count) -> aws_instance.server[0], aws_instance.server[1]
+resource "aws_instance" "server" {
+  count         = 2
+  ami           = data.aws_ami.ubuntu.id
+  instance_type = "t3.micro"
+}
+
+# 2. Addressed by map key (for_each) -> aws_s3_bucket.env["dev"], aws_s3_bucket.env["prod"]
+resource "aws_s3_bucket" "env" {
+  for_each = toset(["dev", "prod"])
+  bucket   = "my-org-data-${each.key}"
+}
+
+# 3. Module instance address example:
+# module.network.module.subnets.aws_subnet.private[0]
 ```
 
 ```bash
-terraform state show 'aws_instance.worker[0]'
-terraform state show 'aws_subnet.tier["app"]'
-terraform state show 'module.network.aws_vpc.main'
+# Using the exact same address syntax across Terraform CLI commands:
+terraform plan -target='aws_s3_bucket.env["prod"]'
+terraform state show 'aws_instance.server[0]'
+terraform state mv 'module.network.aws_vpc.main' 'module.core_net.aws_vpc.main'
 ```
 
 > **ON THE EXAM:** Learn this syntax once. It reappears in `-target`, `terraform state mv`, and the `moved`, `removed` and `import` blocks.
@@ -289,9 +323,16 @@ terraform state show 'module.network.aws_vpc.main'
 * These are named values, not resources. They have no attributes and create no dependencies.
 
 ```hcl
-locals {
-  bootstrap_script = file("${path.module}/scripts/bootstrap.sh")
-  env_name         = terraform.workspace
+resource "aws_instance" "app" {
+  ami           = data.aws_ami.ubuntu.id
+  instance_type = "t3.micro"
+
+  # Reads a script bundled inside this module's directory, regardless of caller location
+  user_data = file("${path.module}/scripts/bootstrap.sh")
+
+  tags = {
+    Environment = terraform.workspace
+  }
 }
 ```
 
@@ -310,27 +351,34 @@ locals {
 * `depends_on` can create cycles too, and is a common cause when it is added carelessly.
 
 ```hcl
-# Example pattern: separate association resource avoids A <-> B cycles
-resource "aws_security_group" "sg_a" {
-  name = "sg-a"
+# BROKEN: Circular dependency between two security groups
+# resource "aws_security_group" "web" {
+#   ingress {
+#     security_groups = [aws_security_group.db.id] # Web depends on DB
+#   }
+# }
+# resource "aws_security_group" "db" {
+#   ingress {
+#     security_groups = [aws_security_group.web.id] # DB depends on Web -> CYCLE!
+#   }
+# }
+
+# FIXED: Separate rule resource breaks the cycle by referencing both
+resource "aws_security_group" "web" {
+  name = "web-sg"
 }
 
-resource "aws_security_group" "sg_b" {
-  name = "sg-b"
+resource "aws_security_group" "db" {
+  name = "db-sg"
 }
 
-resource "aws_security_group_rule" "a_to_b" {
-  type                     = "ingress"
-  from_port                = 8080
-  to_port                  = 8080
-  protocol                 = "tcp"
-  security_group_id        = aws_security_group.sg_a.id
-  source_security_group_id = aws_security_group.sg_b.id
+resource "aws_vpc_security_group_ingress_rule" "db_from_web" {
+  security_group_id            = aws_security_group.db.id
+  referenced_security_group_id = aws_security_group.web.id
+  from_port                    = 5432
+  to_port                      = 5432
+  ip_protocol                  = "tcp"
 }
-```
-
-```bash
-terraform graph
 ```
 
 > **ON THE EXAM:** A cycle error is a modelling problem, not a syntax problem. Terraform is telling you the relationship you described is impossible.
@@ -346,22 +394,23 @@ terraform graph
 | Works for anything Terraform did not create | Couples the two configurations together | 
 
 ```hcl
-# Option A: Query the platform via a data source
-data "aws_vpc" "network_vpc" {
-  tags = {
-    Name = "prod-vpc"
-  }
+# Option A (Preferred): Query the cloud provider directly
+data "aws_vpc" "network" {
+  tags = { Name = "prod-vpc" }
 }
 
-# Option B: Read outputs from another configuration's state
+# Option B: Read outputs from another Terraform state file
 data "terraform_remote_state" "network" {
   backend = "s3"
   config = {
-    bucket = "coriander-tfstate-prod"
-    key    = "network/terraform.tfstate"
-    region = "eu-central-1"
+    bucket = "my-org-terraform-states"
+    key    = "networking/terraform.tfstate"
+    region = "us-east-1"
   }
 }
+
+# Consuming the remote state output:
+# vpc_id = data.terraform_remote_state.network.outputs.vpc_id
 ```
 
 * **The Tiebreaker:** Prefer a data source. Remote state couples two configurations and exposes whatever that state contains to whoever can read it.
@@ -379,9 +428,19 @@ data "terraform_remote_state" "network" {
 * `terraform_data` is the built-in replacement for the old `null_resource` pattern.
 
 ```hcl
-# Built-in replacement pattern using terraform_data instead of null_resource
+# Last-resort provisioner inside a resource
+resource "aws_instance" "legacy" {
+  ami           = data.aws_ami.ubuntu.id
+  instance_type = "t3.micro"
+
+  provisioner "local-exec" {
+    command = "echo ${self.private_ip} >> private_ips.txt"
+  }
+}
+
+# Modern built-in replacement for null_resource (triggers actions on value change)
 resource "terraform_data" "replacement_trigger" {
-  input = aws_instance.web.id
+  input = var.app_version
 }
 ```
 
@@ -431,6 +490,28 @@ The deployment works for months. Then a new region is added, and in that region 
 
 * **D | Stale data, re-init:** `init` handles backend, providers and modules. It has nothing to do with resource ordering, and no data source is involved here.
 
+```hcl
+# Broken: Hardcoded ID creates no graph edge
+resource "aws_security_group_rule" "allow_http" {
+  type              = "ingress"
+  from_port         = 80
+  to_port           = 80
+  protocol          = "tcp"
+  cidr_blocks       = ["0.0.0.0/0"]
+  security_group_id = "sg-0123456789abcdef0" # Hardcoded literal!
+}
+
+# Fixed: Attribute reference guarantees aws_security_group.web is created first
+resource "aws_security_group_rule" "allow_http" {
+  type              = "ingress"
+  from_port         = 80
+  to_port           = 80
+  protocol          = "tcp"
+  cidr_blocks       = ["0.0.0.0/0"]
+  security_group_id = aws_security_group.web.id
+}
+```
+
 > **THE SIGNAL:** It worked for months because Terraform happened to choose a workable order. Nothing changed except the luck.
 
 ### Worked Scenario 2 of 4
@@ -461,6 +542,21 @@ A junior engineer writes a `resource` block for the VPC so that the configuratio
 * **C | Terraform errors:** Terraform has no idea the object exists. It compares configuration with state, and state is empty here, so a create is the honest answer.
 
 * **D | Destroyed next apply:** Mixes up the failure. The danger with a wrongly declared resource is destroying somebody else's object later, and that requires importing it first.
+
+```hcl
+# Wrong: Attempts to create a duplicate VPC
+# resource "aws_vpc" "shared" {
+#   cidr_block = "10.0.0.0/16"
+#   tags       = { Name = "shared-vpc" }
+# }
+
+# Right: Queries the existing VPC without taking ownership
+data "aws_vpc" "shared" {
+  tags = {
+    Name = "shared-vpc"
+  }
+}
+```
 
 > **THE SIGNAL:** Apply the destroy test. If this configuration were destroyed, should the shared VPC go with it? Obviously not. So it is a data source.
 
@@ -493,6 +589,19 @@ The next plan shows the data source as `will be read during apply`, and every do
 
 * **D | Plan with `-refresh=false`:** Refresh concerns re-reading existing state. It does not make a deferred data source resolve, and it would hide external changes as well.
 
+```hcl
+# Before: Explicit depends_on defers the read whenever the cluster changes
+data "aws_eks_cluster" "main" {
+  name       = "prod-cluster"
+  depends_on = [aws_eks_cluster.main]
+}
+
+# After: Referencing the resource's name attribute creates an implicit dependency
+data "aws_eks_cluster" "main" {
+  name = aws_eks_cluster.main.name
+}
+```
+
 > **THE SIGNAL:** `depends_on` with a changing dependency defers the read. Everything downstream inherits that unknown, which is why the plan emptied out.
 
 ### Worked Scenario 4 of 4
@@ -523,6 +632,14 @@ A consuming team adds the module to their root configuration and the apply fails
 * **C | Run `terraform get`:** `terraform get` installs modules, and `init` already does it. The module was clearly installed, since Terraform reached the point of reading the file.
 
 * **D | Pass the file in:** Modules can read files perfectly well. Passing the content in would work and would push a detail onto every consumer for no reason.
+
+```hcl
+# Broken when called from a root module: looks in the caller's directory
+# user_data = file("${path.root}/init.sh")
+
+# Fixed: always resolves relative to the module's own directory
+user_data = file("${path.module}/init.sh")
+```
 
 > **THE SIGNAL:** Testing a module from its own directory cannot catch this class of bug, because that is the one place both paths agree.
 
