@@ -342,20 +342,161 @@ Terraform also supports the legacy `.*` splat syntax. Prefer `[*]`, as `.*` is t
 * To output a literal `${`, double the dollar sign (`$${`). The same trick works for the percent form (`%%{`).
 
 * For anything longer than a line or two, put it in a file and use `templatefile` instead.
+---
+
+**1. Interpolation**
 
 ```hcl
 locals {
-  greeting = "Hello, ${var.env}!"
+  bucket = "myapp-${var.env}-${var.region}"   # env = "prod", region = "eu-central-1"
+  upper  = "APP_${upper(var.env)}"
+  math   = "Port is ${8000 + 80}"
+}
+```
 
-  config_snippet = <<-EOF
-    environment = "${var.env}"
-    literal_var = "$${NOT_INTERPOLATED}"
-    %{if var.env == "prod"}
-    strict_mode = true
-    %{endif}
+Result:
+
+```
+bucket = "myapp-prod-eu-central-1"
+upper  = "APP_PROD"
+math   = "Port is 8080"
+```
+
+---
+
+**2. Heredoc: `<<EOF` vs `<<-EOF`**
+
+```hcl
+locals {
+  plain = <<EOF
+Hello ${var.env}
+  keeps indent
+EOF
+
+  indented = <<-EOF
+    Hello ${var.env}
+      keeps relative indent
   EOF
 }
 ```
+
+Result (`plain` and `indented` are identical):
+
+```
+Hello prod
+  keeps indent
+```
+
+---
+
+**3. Conditional**
+
+```hcl
+locals {
+  log = "level=%{ if var.debug }debug%{ else }info%{ endif }"   # debug = true
+}
+```
+
+Result:
+
+```
+level=debug
+```
+
+---
+
+**4. Loop (with `~` to strip stray blank lines)**
+
+```hcl
+# servers = ["10.0.0.1", "10.0.0.2", "10.0.0.3"]
+output "hosts" {
+  value = <<-EOT
+    %{ for ip in var.servers ~}
+    server ${ip}
+    %{ endfor ~}
+  EOT
+}
+```
+
+Result:
+
+```
+server 10.0.0.1
+server 10.0.0.2
+server 10.0.0.3
+```
+
+Without the `~`, each directive line leaves an empty line behind.
+
+---
+
+**5. Escaping**
+
+```hcl
+locals {
+  shell = "echo $${HOME}"
+  doc   = "Use %%{ if } for conditionals"
+}
+```
+
+Result:
+
+```
+shell = "echo ${HOME}"
+doc   = "Use %{ if } for conditionals"
+```
+
+---
+
+**6. `templatefile`**
+
+`templates/app.conf.tpl`:
+
+```
+listen ${port};
+%{ for host in hosts ~}
+server_name ${host};
+%{ endfor ~}
+%{ if enable_ssl ~}
+ssl_certificate /etc/ssl/${primary_host}.crt;
+%{ endif ~}
+```
+
+```hcl
+locals {
+  conf = templatefile("${path.module}/templates/app.conf.tpl", {
+    port         = 443
+    hosts        = ["example.com", "www.example.com"]
+    primary_host = "example.com"
+    enable_ssl   = true
+  })
+}
+```
+
+Result:
+
+```
+listen 443;
+server_name example.com;
+server_name www.example.com;
+ssl_certificate /etc/ssl/example.com.crt;
+```
+
+Only the variables you pass in are visible inside the template, and the same escaping rules apply.
+
+---
+
+**Quick rule of thumb**
+
+| Need | Use |
+|---|---|
+| Insert a value | `"text-${expr}"` |
+| Multi-line string | `<<-EOF` |
+| If/else in a string | `%{ if }...%{ else }...%{ endif }` |
+| Loop in a string | `%{ for x in list }...%{ endfor }` |
+| Remove blank lines | `~` inside the directive |
+| Literal `${` / `%{` | `$${` / `%%{` |
+| Longer than a line or two | `templatefile("path", { vars })` |
 
 > **ON THE EXAM:** Heredocs are for readability in configuration. Real templates belong in their own file, rendered with `templatefile`.
 
