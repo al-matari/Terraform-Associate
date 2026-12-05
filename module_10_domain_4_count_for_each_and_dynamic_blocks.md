@@ -27,8 +27,17 @@ resource "aws_instance" "worker" {
   instance_type = "t3.micro"
 
   tags = {
-    Name = "worker-${count.index}"
+    Name = "worker-${count.index}" # worker-0, worker-1, worker-2
   }
+}
+
+# Referencing a specific instance and all instances (splat expression)
+output "first_worker_id" {
+  value = aws_instance.worker[0].id
+}
+
+output "all_worker_ips" {
+  value = aws_instance.worker[*].private_ip
 }
 ```
 
@@ -47,19 +56,27 @@ resource "aws_instance" "worker" {
 * `for_each` over an empty map achieves the same thing, and keeps named addressing.
 
 ```hcl
-variable "enable_bastion" {
-  type    = bool
-  default = false
+variable "environment" {
+  type    = string
+  default = "dev"
 }
 
 resource "aws_instance" "bastion" {
-  count         = var.enable_bastion ? 1 : 0
+  count         = var.environment == "prod" ? 1 : 0
   ami           = "ami-0c55b159cbfafe1f0"
   instance_type = "t3.micro"
 }
 
-output "bastion_public_ip" {
-  value = try(aws_instance.bastion[0].public_ip, null)
+# Safe reference when count might be 0
+output "bastion_ip" {
+  value = var.environment == "prod" ? aws_instance.bastion[0].public_ip : null
+}
+
+# Alternative: empty-map conditional pattern with for_each
+resource "aws_instance" "bastion_named" {
+  for_each      = var.environment == "prod" ? { primary = "t3.micro" } : {}
+  ami           = "ami-0c55b159cbfafe1f0"
+  instance_type = each.value
 }
 ```
 
@@ -78,14 +95,39 @@ output "bastion_public_ip" {
 * Instances form a map, addressed with a string in square brackets.
 
 ```hcl
-variable "buckets" {
+# Using a set of strings (converted from a list)
+variable "subnet_names" {
   type    = list(string)
-  default = ["logs", "metrics", "backups"]
+  default = ["public-a", "public-b"]
 }
 
-resource "aws_s3_bucket" "team_buckets" {
-  for_each = toset(var.buckets)
-  bucket   = "coriander-${each.key}"
+resource "aws_subnet" "this" {
+  for_each   = toset(var.subnet_names)
+  vpc_id     = aws_vpc.main.id
+  cidr_block = "10.0.${index(var.subnet_names, each.key)}.0/24"
+
+  tags = {
+    Name = each.key # identical to each.value for sets
+  }
+}
+
+# Using a map of key => value pairs
+resource "aws_instance" "service" {
+  for_each = {
+    web = "t3.small"
+    api = "t3.medium"
+  }
+
+  ami           = "ami-0c55b159cbfafe1f0"
+  instance_type = each.value
+
+  tags = {
+    Name = each.key
+  }
+}
+
+output "api_instance_id" {
+  value = aws_instance.service["api"].id
 }
 ```
 
@@ -101,21 +143,19 @@ resource "aws_s3_bucket" "team_buckets" {
 | `{}` | No instances. Valid, and the empty-map conditional pattern | 
 | `var.names` (a list) | **Error**, unless converted. This is the usual first mistake | 
 
-```hcl
-resource "aws_instance" "service" {
-  for_each = {
-    web = 2
-    api = 5
-  }
-
-  ami           = "ami-0c55b159cbfafe1f0"
-  instance_type = "t3.micro"
-
-  tags = {
-    Role      = each.key
-    PortCount = tostring(each.value)
-  }
-}
+```bash
+# Inspecting how Terraform evaluates set/map expressions in terraform console
+$ terraform console
+> toset(["a", "b"])
+toset([
+  "a",
+  "b",
+])
+> keys({ web = 2, api = 5 })
+[
+  "api",
+  "web",
+]
 ```
 
 > **ON THE EXAM:** A set makes key and value identical. A map is the only way to carry a payload alongside the key.
@@ -133,26 +173,25 @@ resource "aws_instance" "service" {
 * This is Module 9’s `for` expression and this module's `for_each` working together.
 
 ```hcl
-variable "subnets" {
+variable "databases" {
   type = list(object({
-    name = string
-    cidr = string
+    name           = string
+    engine_version = string
+    instance_class = string
   }))
   default = [
-    { name = "app", cidr = "10.0.1.0/24" },
-    { name = "db",  cidr = "10.0.2.0/24" },
+    { name = "users", engine_version = "15.4", instance_class = "db.t3.micro" },
+    { name = "orders", engine_version = "15.4", instance_class = "db.t3.small" }
   ]
 }
 
-resource "aws_subnet" "tiered" {
-  for_each = { for s in var.subnets : s.name => s }
+resource "aws_db_instance" "this" {
+  for_each = { for db in var.databases : db.name => db }
 
-  vpc_id     = aws_vpc.main.id
-  cidr_block = each.value.cidr
-
-  tags = {
-    Name = each.key
-  }
+  identifier     = "prod-${each.key}"
+  engine         = "postgres"
+  engine_version = each.value.engine_version
+  instance_class = each.value.instance_class
 }
 ```
 
@@ -168,22 +207,14 @@ resource "aws_subnet" "tiered" {
 | Conditional creation with zero | Adding or removing one is safe | 
 | Identity is a position | Identity is a key | 
 
-```hcl
-# Positional (count): interchangeable workers
-resource "aws_instance" "pool" {
-  count         = 2
-  ami           = "ami-0c55b159cbfafe1f0"
-  instance_type = "t3.micro"
-}
-
-# Keyed (for_each): distinct named environments
-resource "aws_s3_bucket" "env_state" {
-  for_each = toset(["dev", "stage"])
-  bucket   = "state-${each.key}"
-}
-```
-
 * **The Tiebreaker:** Ask whether removing the middle item should disturb the others. With `count` it does. With `for_each` it never does.
+
+```hcl
+# With count: removing "b" from ["a", "b", "c"] shifts "c" from index [2] to index [1],
+# forcing Terraform to modify or recreate the resource at index [1].
+# With for_each: removing "b" from toset(["a", "b", "c"]) only destroys ["b"];
+# ["a"] and ["c"] remain untouched.
+```
 
 ## 7. How Instances Are Addressed
 
@@ -196,9 +227,15 @@ resource "aws_s3_bucket" "env_state" {
 | **Neither** | `aws_instance.web` — no index at all | 
 
 ```bash
-terraform state show 'aws_instance.worker[0]'
-terraform state show 'aws_instance.service["api"]'
-terraform state show 'module.app["eu-west-1"]'
+# Viewing addresses in state
+$ terraform state list
+aws_instance.web[0]
+aws_instance.web["api"]
+module.app[0].aws_s3_bucket.data
+module.app["eu-west-1"].aws_s3_bucket.data
+
+# Targeting a specific keyed instance (note shell quoting for brackets/quotes)
+$ terraform plan -target='aws_instance.web["api"]'
 ```
 
 > **ON THE EXAM:** These addresses appear in plan output, in `-target`, in state commands and in `moved` blocks. Recognising them is worth marks on its own.
@@ -216,20 +253,36 @@ terraform state show 'module.app["eu-west-1"]'
 * The real fix is structural: key on something you already know, such as a variable, not on a generated identifier.
 
 ```hcl
-variable "server_names" {
-  type    = list(string)
-  default = ["app-1", "app-2"]
+# INVALID: random_id.server.hex is not known until apply
+resource "random_id" "server" {
+  count       = 2
+  byte_length = 4
 }
 
-# Good: key comes from known input; computed IP is used inside the block body
-resource "aws_route53_record" "server_a" {
-  for_each = toset(var.server_names)
+resource "aws_instance" "bad" {
+  for_each      = toset(random_id.server[*].hex) # Error: Invalid for_each argument
+  ami           = "ami-0c55b159cbfafe1f0"
+  instance_type = "t3.micro"
+}
 
-  zone_id = aws_route53_zone.internal.zone_id
-  name    = "${each.key}.internal.example.com"
-  type    = "A"
-  ttl     = 300
-  records = [aws_instance.app[each.key].private_ip]
+# VALID: Key on known input, use computed value inside the resource body
+variable "server_names" {
+  default = ["alpha", "beta"]
+}
+
+resource "random_id" "server_named" {
+  for_each    = toset(var.server_names)
+  byte_length = 4
+}
+
+resource "aws_instance" "good" {
+  for_each      = toset(var.server_names)
+  ami           = "ami-0c55b159cbfafe1f0"
+  instance_type = "t3.micro"
+
+  tags = {
+    Name = "${each.key}-${random_id.server_named[each.key].hex}"
+  }
 }
 ```
 
@@ -248,9 +301,33 @@ resource "aws_route53_record" "server_a" {
 * Both restrictions are documented rules, not quirks. Expect them as options.
 
 ```hcl
-# Invalid patterns (not allowed as for_each keys/collections):
-# 1. Impure function: for_each = toset([uuid()])
-# 2. Sensitive value:   for_each = toset(var.sensitive_names)
+variable "api_tokens" {
+  type      = map(string)
+  sensitive = true
+}
+
+# INVALID: Sensitive values cannot be used in for_each
+resource "null_resource" "bad_sensitive" {
+  for_each = var.api_tokens
+}
+
+# INVALID: Impure functions are deferred until apply
+resource "null_resource" "bad_impure" {
+  for_each = toset([timestamp()])
+}
+
+# VALID: Key on non-sensitive names, pass sensitive values inside the block
+variable "token_names" {
+  type    = set(string)
+  default = ["ci", "deploy"]
+}
+
+resource "aws_ssm_parameter" "tokens" {
+  for_each = var.token_names
+  name     = "/app/tokens/${each.key}"
+  type     = "SecureString"
+  value    = var.api_tokens[each.key] # Sensitive value is safe inside arguments
+}
 ```
 
 > **ON THE EXAM:** Sensitive values cannot be instance keys, because an instance key is a name that will appear in plans, state and error messages.
@@ -268,15 +345,30 @@ resource "aws_route53_record" "server_a" {
 * Aliased providers still have to be passed in explicitly with the `providers` meta-argument, as in Module 2.
 
 ```hcl
-module "regional_service" {
-  for_each = toset(["eu-central-1", "eu-west-1"])
-  source   = "./modules/service"
-
-  region = each.key
+variable "tenants" {
+  type = map(object({
+    vpc_cidr = string
+  }))
+  default = {
+    acme   = { vpc_cidr = "10.10.0.0/16" }
+    globex = { vpc_cidr = "10.20.0.0/16" }
+  }
 }
 
-output "regional_endpoints" {
-  value = { for k, m in module.regional_service : k => m.endpoint }
+module "tenant_network" {
+  source   = "./modules/network"
+  for_each = var.tenants
+
+  tenant_name = each.key
+  cidr_block  = each.value.vpc_cidr
+
+  providers = {
+    aws = aws.primary
+  }
+}
+
+output "tenant_vpc_ids" {
+  value = { for k, mod in module.tenant_network : k => mod.vpc_id }
 }
 ```
 
@@ -295,19 +387,26 @@ output "regional_endpoints" {
 * The alternative is `terraform state mv` per instance, which is the same idea done by hand.
 
 ```hcl
+# Declarative migration using moved blocks (Terraform 1.1+)
 moved {
-  from = aws_s3_bucket.team_buckets[0]
-  to   = aws_s3_bucket.team_buckets["logs"]
+  from = aws_db_instance.prod[0]
+  to   = aws_db_instance.prod["users"]
 }
 
 moved {
-  from = aws_s3_bucket.team_buckets[1]
-  to   = aws_s3_bucket.team_buckets["metrics"]
+  from = aws_db_instance.prod[1]
+  to   = aws_db_instance.prod["orders"]
 }
 ```
 
 ```bash
-terraform plan
+# Imperative alternative via CLI
+$ terraform state mv 'aws_db_instance.prod[0]' 'aws_db_instance.prod["users"]'
+$ terraform state mv 'aws_db_instance.prod[1]' 'aws_db_instance.prod["orders"]'
+
+# Verify zero destruction after adding moved blocks or running state mv
+$ terraform plan
+No changes. Your infrastructure matches the configuration.
 ```
 
 > **ON THE EXAM:** The migration is safe and it is not automatic. Without `moved` blocks, a purely cosmetic refactor destroys production.
@@ -327,25 +426,28 @@ terraform plan
 ```hcl
 variable "ingress_rules" {
   type = list(object({
+    port        = number
     description = string
-    from_port   = number
-    to_port     = number
     cidr_blocks = list(string)
   }))
-  default = []
+  default = [
+    { port = 80, description = "HTTP", cidr_blocks = ["0.0.0.0/0"] },
+    { port = 443, description = "HTTPS", cidr_blocks = ["0.0.0.0/0"] }
+  ]
 }
 
-resource "aws_security_group" "app" {
-  name = "app-sg"
+resource "aws_security_group" "web" {
+  name   = "web-sg"
+  vpc_id = aws_vpc.main.id
 
   dynamic "ingress" {
-    for_each = { for r in var.ingress_rules : r.description => r }
-    iterator = rule
+    for_each = var.ingress_rules
+    iterator = rule # Optional: defaults to block label ("ingress")
 
     content {
       description = rule.value.description
-      from_port   = rule.value.from_port
-      to_port     = rule.value.to_port
+      from_port   = rule.value.port
+      to_port     = rule.value.port
       protocol    = "tcp"
       cidr_blocks = rule.value.cidr_blocks
     }
@@ -368,11 +470,22 @@ resource "aws_security_group" "app" {
 * The `for_each` value must be a collection with one element per desired nested block.
 
 ```hcl
-# Not valid: lifecycle is a meta-argument block and cannot be generated dynamically
-# resource "aws_s3_bucket" "example" {
-#   bucket = "example"
-#   dynamic "lifecycle" { ... } # Error: Blocks of type "lifecycle" are not expected here.
-# }
+resource "aws_s3_bucket" "logs" {
+  bucket = "my-app-logs-bucket"
+
+  # INVALID: Terraform rejects dynamic lifecycle or provisioner blocks
+  # dynamic "lifecycle" {
+  #   for_each = var.protect_bucket ? [1] : []
+  #   content {
+  #     prevent_destroy = true
+  #   }
+  # }
+
+  # VALID: lifecycle must be declared statically
+  lifecycle {
+    prevent_destroy = true
+  }
+}
 ```
 
 > **ON THE EXAM:** Meta-arguments are read before expressions are evaluated. Anything Terraform needs early cannot be produced by something evaluated late.
@@ -390,11 +503,21 @@ resource "aws_security_group" "app" {
 * Same shape as the `-target` warning in Module 5. Powerful, documented, and explicitly not for routine use.
 
 ```hcl
-# Often clearer in a root configuration than a dynamic block when rules are fixed:
-resource "aws_security_group" "web" {
-  name = "web-sg"
+# Preferred in a root module when rules are fixed and small in number:
+resource "aws_security_group" "simple" {
+  name   = "simple-sg"
+  vpc_id = aws_vpc.main.id
 
   ingress {
+    description = "HTTP"
+    from_port   = 80
+    to_port     = 80
+    protocol    = "tcp"
+    cidr_blocks = ["0.0.0.0/0"]
+  }
+
+  ingress {
+    description = "HTTPS"
     from_port   = 443
     to_port     = 443
     protocol    = "tcp"
@@ -449,6 +572,19 @@ A configuration creates a set of DNS records, one per application server. An eng
 
 * **D | Use `count` instead:** `count` has the same rule. Its number must also be known at plan time, so this trades one plan-time error for another.
 
+```hcl
+# Fix for Scenario 1 (Option B):
+resource "aws_route53_record" "app" {
+  for_each = toset(var.server_names) # Known at plan time
+
+  zone_id = var.zone_id
+  name    = "${each.key}.internal.example.com"
+  type    = "A"
+  ttl     = 300
+  records = [aws_instance.app[each.key].private_ip] # Computed value inside body is fine
+}
+```
+
 > **THE SIGNAL:** Only the key must be known. Everything inside the block body may be computed, which is what makes the fix cheap.
 
 ### Worked Scenario 2 of 4
@@ -479,6 +615,21 @@ An engineer asks how to make the bastion conditional without splitting the modul
 * **C | An empty `dynamic` block:** Dynamic blocks repeat nested blocks inside a resource. They cannot decide whether the resource itself exists.
 
 * **D | All arguments `null`:** `null` means ‘use the provider default’, so the resource is still created. It would be built with defaults, which is worse than either outcome.
+
+```hcl
+# Fix for Scenario 2 (Option B):
+resource "aws_instance" "bastion" {
+  count         = var.environment == "production" ? 1 : 0
+  ami           = var.bastion_ami
+  instance_type = "t3.micro"
+}
+
+resource "aws_security_group" "bastion" {
+  count  = var.environment == "production" ? 1 : 0
+  name   = "bastion-sg"
+  vpc_id = var.vpc_id
+}
+```
 
 > **THE SIGNAL:** `for_each` over an empty map does the same job and keeps named addressing. Both are correct; `count` is the one questions expect.
 
@@ -511,6 +662,19 @@ Terraform rejects the configuration.
 
 * **D | Not supported in modules:** `prevent_destroy` works anywhere a `lifecycle` block is valid. Module scope has nothing to do with it.
 
+```hcl
+# Fix for Scenario 3 (Option A):
+resource "aws_db_instance" "core" {
+  identifier     = "core-db"
+  engine         = "postgres"
+  instance_class = "db.t3.medium"
+
+  lifecycle {
+    prevent_destroy = true
+  }
+}
+```
+
 > **THE SIGNAL:** `prevent_destroy` also requires a literal value, so it cannot be driven by a variable either. Module 11 returns to this.
 
 ### Worked Scenario 4 of 4
@@ -541,6 +705,21 @@ The change is purely a refactor. The plan proposes to destroy all nine databases
 * **C | Apply with `-refresh=false`:** Refresh controls re-reading remote objects. It has no effect on addressing, and would only make the plan less accurate.
 
 * **D | Migration unsupported:** It is supported and routine. `moved` blocks exist for precisely this refactor, and `terraform state mv` did the job before them.
+
+```hcl
+# Fix for Scenario 4 (Option B):
+resource "aws_db_instance" "this" {
+  for_each   = toset(var.db_names)
+  identifier = each.key
+  # ...
+}
+
+moved {
+  from = aws_db_instance.this[0]
+  to   = aws_db_instance.this["db-1"]
+}
+# ... repeat moved block for indices 1 through 8
+```
 
 > **THE SIGNAL:** Terraform compares addresses, not intentions. A refactor that changes addresses is indistinguishable from a deletion unless you say otherwise.
 
