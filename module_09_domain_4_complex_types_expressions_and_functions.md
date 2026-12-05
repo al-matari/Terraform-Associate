@@ -171,17 +171,163 @@ locals {
 
 * With `for_each` the instances form a map, so you want `values()` or a `for` expression instead.
 
+---
+
+**1. Basic splat vs. the equivalent `for` expression**
+
 ```hcl
-resource "aws_instance" "worker" {
+variable "users" {
+  default = [
+    { name = "alice", role = "admin" },
+    { name = "bob",   role = "dev"   },
+    { name = "carol", role = "dev"   },
+  ]
+}
+
+output "names_splat" {
+  value = var.users[*].name
+}
+
+# Equivalent for expression (more verbose)
+output "names_for" {
+  value = [for u in var.users : u.name]
+}
+# Both return: ["alice", "bob", "carol"]
+```
+
+---
+
+**2. Splat with `count` (instances already form a list)**
+
+```hcl
+resource "aws_instance" "web" {
   count         = 3
-  ami           = "ami-0c55b159cbfafe1f0"
+  ami           = "ami-0abcdef1234567890"
+  instance_type = "t3.micro"
+
+  tags = {
+    Name = "web-${count.index}"
+  }
+}
+
+output "web_ids" {
+  value = aws_instance.web[*].id
+}
+
+output "web_private_ips" {
+  value = aws_instance.web[*].private_ip
+}
+```
+
+Without the splat you would write `[for i in aws_instance.web : i.id]`.
+
+---
+
+**3. Splat on a single object (the gotcha)**
+
+Terraform wraps a non-list value in a single-element list, which is rarely what you want:
+
+```hcl
+variable "config" {
+  default = { name = "app", port = 8080 }
+}
+
+output "surprise" {
+  value = var.config[*].name
+}
+# Returns ["app"] (a one-element list), not "app"
+```
+
+If you just want the attribute, use `var.config.name`.
+
+This wrapping is intentional for optional (nullable) values: `null` becomes `[]` and a non-null value becomes a one-element list, which is handy with `dynamic` blocks:
+
+```hcl
+variable "logging" {
+  type    = object({ bucket = string })
+  default = null
+}
+
+resource "aws_s3_bucket" "this" {
+  bucket = "my-bucket"
+
+  dynamic "logging" {
+    for_each = var.logging[*]
+    content {
+      target_bucket = logging.value.bucket
+    }
+  }
+}
+```
+
+---
+
+**4. Splat with `for_each` (instances form a map)**
+
+```hcl
+resource "aws_instance" "web" {
+  for_each      = toset(["a", "b", "c"])
+  ami           = "ami-0abcdef1234567890"
   instance_type = "t3.micro"
 }
 
-output "worker_ids" {
-  value = aws_instance.worker[*].id
+# This does NOT work as hoped: the resource is a map, not a list
+# output "ids" { value = aws_instance.web[*].id }
+
+# Option 1: values() turns the map into a list, then splat
+output "ids_values_splat" {
+  value = values(aws_instance.web)[*].id
+}
+
+# Option 2: for expression producing a list
+output "ids_list" {
+  value = [for i in aws_instance.web : i.id]
+}
+
+# Option 3: for expression keeping the keys (a map)
+output "ids_map" {
+  value = { for k, i in aws_instance.web : k => i.id }
+}
+# {"a" = "i-...", "b" = "i-...", "c" = "i-..."}
+```
+
+---
+
+**5. Useful splat variations**
+
+```hcl
+# Nested attribute access
+output "first_ebs_ids" {
+  value = aws_instance.web[*].root_block_device[0].volume_id
+}
+
+# Splat feeding another resource
+resource "aws_lb_target_group_attachment" "web" {
+  count            = length(aws_instance.web)
+  target_group_arn = aws_lb_target_group.web.arn
+  target_id        = aws_instance.web[count.index].id
+}
+
+# Splat inside a function
+output "ip_list" {
+  value = join(",", aws_instance.web[*].private_ip)
 }
 ```
+
+---
+
+**Quick rule of thumb**
+
+| Situation | Use |
+|---|---|
+| `count` resource or a list variable | `thing[*].attr` |
+| `for_each` resource | `values(thing)[*].attr` or a `for` expression |
+| Need to keep map keys | `{ for k, v in thing : k => v.attr }` |
+| Single object | Plain `thing.attr`, not a splat |
+| Optional (nullable) value into a `dynamic` block | `var.opt[*]` |
+
+Terraform also supports the legacy `.*` splat syntax. Prefer `[*]`, as `.*` is the older style and behaves slightly differently when chained with index operations.
+
 
 > **ON THE EXAM:** Splat suits `count`. `for_each` produces a map, and a splat over a map is a common mistake.
 
