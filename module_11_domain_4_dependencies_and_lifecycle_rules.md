@@ -21,15 +21,26 @@
 * Everything else in this module exists for cases references cannot express.
 
 ```hcl
-resource "aws_vpc" "core" {
-  cidr_block = "10.10.0.0/16"
+resource "aws_vpc" "main" {
+  cidr_block = "10.0.0.0/16"
 }
 
-# Implicit dependency created via aws_vpc.core.id reference
+# GOOD: Implicit dependency via attribute reference
 resource "aws_subnet" "app" {
-  vpc_id     = aws_vpc.core.id
-  cidr_block = "10.10.1.0/24"
+  vpc_id     = aws_vpc.main.id
+  cidr_block = "10.0.1.0/24"
 }
+
+# BAD (Module 7's failure): Hardcoded ID creates no graph edge
+resource "aws_subnet" "broken" {
+  vpc_id     = "vpc-0a1b2c3d4e5f67890"
+  cidr_block = "10.0.2.0/24"
+}
+```
+
+```bash
+# Inspect the dependency edges Terraform builds from references
+terraform graph | grep -E "aws_vpc|aws_subnet"
 ```
 
 > **ON THE EXAM:** Reach for `depends_on` only after establishing that no reference can express the relationship. That is the order of operations.
@@ -47,18 +58,27 @@ resource "aws_subnet" "app" {
 * It does not force replacement. A changed dependency is ordered before, not propagated into.
 
 ```hcl
-resource "aws_iam_role_policy" "app_policy" {
-  name   = "app-policy"
-  role   = aws_iam_role.app_role.id
-  policy = data.aws_iam_policy_document.app_permissions.json
+resource "aws_iam_role" "app" {
+  name               = "app-role"
+  assume_role_policy = data.aws_iam_policy_document.assume.json
 }
 
-resource "aws_instance" "app_server" {
-  ami           = "ami-0c55b159cbfafe1f0"
-  instance_type = "t3.micro"
+resource "aws_iam_role_policy" "s3_access" {
+  name   = "s3-access"
+  role   = aws_iam_role.app.id
+  policy = data.aws_iam_policy_document.s3.json
+}
 
-  # Ensures the policy attachment exists before the instance boots, even with no attribute reference
-  depends_on = [aws_iam_role_policy.app_policy]
+resource "aws_instance" "worker" {
+  ami                  = "ami-0c55b159cbfafe1f0"
+  instance_type        = "t3.micro"
+  iam_instance_profile = aws_iam_instance_profile.app.name
+
+  # Explicit dependency: the instance needs the inline policy active at boot,
+  # even though no attribute of aws_iam_role_policy is passed here.
+  depends_on = [
+    aws_iam_role_policy.s3_access
+  ]
 }
 ```
 
@@ -74,11 +94,30 @@ resource "aws_instance" "app_server" {
 | Self-documenting in the code | Needs a comment explaining why | 
 | Keeps plan output informative | Can make downstream values unknown | 
 
-```bash
-terraform graph
+* **The Tiebreaker:** On a data source, `depends_on` with a changing dependency defers the read to apply. Module 7 showed what that costs.
+
+```hcl
+# Implicit: read happens during `terraform plan` if subnet_id is already known
+data "aws_subnet" "selected" {
+  id = aws_subnet.app.id
+}
+
+# Explicit on a data source: if aws_iam_role_policy.s3_access is changing,
+# Terraform defers reading this data source until `terraform apply`,
+# turning its outputs into "(known after apply)" during plan.
+data "aws_s3_bucket" "config" {
+  bucket = "my-app-config-bucket"
+
+  depends_on = [
+    aws_iam_role_policy.s3_access
+  ]
+}
 ```
 
-* **The Tiebreaker:** On a data source, `depends_on` with a changing dependency defers the read to apply. Module 7 showed what that costs.
+```bash
+# Observe "(known after apply)" on downstream resources when a data source read is deferred
+terraform plan
+```
 
 ## 4. The `lifecycle` Block
 
@@ -99,6 +138,9 @@ resource "aws_instance" "web" {
 
   lifecycle {
     create_before_destroy = true
+    prevent_destroy       = false
+    ignore_changes        = [tags["LastPatched"]]
+    replace_triggered_by  = [aws_s3_object.app_config.etag]
   }
 }
 ```
@@ -118,16 +160,30 @@ resource "aws_instance" "web" {
 * The others: plan-time keys, and dynamic blocks not generating meta-arguments.
 
 ```hcl
-# Valid: literal boolean inside lifecycle
-resource "aws_s3_bucket" "audit" {
-  bucket = "coriander-audit-logs"
-
-  lifecycle {
-    prevent_destroy = true
-  }
+variable "protect_db" {
+  type    = bool
+  default = true
 }
 
-# Invalid: expressions/variables are not allowed for prevent_destroy or create_before_destroy
+resource "aws_db_instance" "main" {
+  identifier     = "prod-db"
+  engine         = "postgres"
+  instance_class = "db.t3.medium"
+
+  lifecycle {
+    # VALID: Literal boolean
+    prevent_destroy = true
+
+    # INVALID: Variables, locals, and functions are rejected at validation time
+    # prevent_destroy = var.protect_db
+  }
+}
+```
+
+```bash
+# Running validate immediately catches non-literal lifecycle values:
+# Error: Variables not allowed
+terraform validate
 ```
 
 > **ON THE EXAM:** A module cannot offer ‘protect this resource’ as a variable. Callers who need that must write the `lifecycle` block themselves.
@@ -145,15 +201,22 @@ resource "aws_s3_bucket" "audit" {
 * Destroy provisioners do not run when `create_before_destroy` is set.
 
 ```hcl
-resource "aws_launch_template" "app" {
-  name_prefix   = "app-lt-"
-  image_id      = "ami-0c55b159cbfafe1f0"
-  instance_type = "t3.micro"
+resource "aws_acm_certificate" "api" {
+  domain_name       = "api.example.com"
+  validation_method = "DNS"
 
   lifecycle {
+    # New cert is created and validated before the old one is deleted
     create_before_destroy = true
   }
 }
+```
+
+```bash
+# In `terraform plan` output, look for the ordering symbol:
+# Default replacement:               -/+ destroy and then create replacement
+# With create_before_destroy = true: +/- create replacement and then destroy
+terraform plan
 ```
 
 > **ON THE EXAM:** This is objective 4f by name. Expect it as the answer whenever a scenario says a replacement must not cause an outage.
@@ -171,10 +234,18 @@ resource "aws_launch_template" "app" {
 * Other constraints exist too: quotas, port bindings, and anything else that admits only one holder.
 
 ```hcl
-# Using name_prefix avoids a name clash when create_before_destroy creates the replacement first
-resource "aws_security_group" "web_sg" {
+# FAILS on replacement: two security groups cannot share the fixed name "web-sg"
+resource "aws_security_group" "collision" {
+  name = "web-sg"
+
+  lifecycle {
+    create_before_destroy = true
+  }
+}
+
+# SUCCEEDS on replacement: name_prefix generates a unique suffix for the new object
+resource "aws_security_group" "safe" {
   name_prefix = "web-sg-"
-  vpc_id      = aws_vpc.core.id
 
   lifecycle {
     create_before_destroy = true
@@ -197,17 +268,28 @@ resource "aws_security_group" "web_sg" {
 * So it can change replacement behaviour for things you did not name.
 
 ```hcl
-resource "aws_kms_key" "data_key" {
-  description = "Encryption key"
+# Resource B (dependency)
+resource "aws_launch_template" "app" {
+  name_prefix   = "app-lt-"
+  image_id      = "ami-0c55b159cbfafe1f0"
+  instance_type = "t3.micro"
+
+  lifecycle {
+    # Implicitly true because aws_autoscaling_group.app depends on this resource.
+    # Setting `create_before_destroy = false` here produces a cycle/conflict error.
+    create_before_destroy = true
+  }
 }
 
-# Enabling create_before_destroy here implicitly requires aws_kms_key.data_key
-# to also support create_before_destroy if replaced alongside this resource
-resource "aws_ebs_volume" "data_vol" {
-  availability_zone = "eu-central-1a"
-  size              = 50
-  encrypted         = true
-  kms_key_id        = aws_kms_key.data_key.arn
+# Resource A (dependent)
+resource "aws_autoscaling_group" "app" {
+  name_prefix      = "app-asg-"
+  min_size         = 2
+  max_size         = 4
+  launch_template {
+    id      = aws_launch_template.app.id
+    version = "$Latest"
+  }
 
   lifecycle {
     create_before_destroy = true
@@ -230,13 +312,8 @@ resource "aws_ebs_volume" "data_vol" {
 * It must be a literal `true`. It cannot be driven by a variable.
 
 ```hcl
-resource "aws_db_instance" "ledger" {
-  engine              = "postgres"
-  instance_class      = "db.t3.small"
-  allocated_storage   = 20
-  username            = "admin"
-  password            = var.db_password
-  skip_final_snapshot = true
+resource "aws_s3_bucket" "terraform_state" {
+  bucket = "company-prod-tfstate-98231"
 
   lifecycle {
     prevent_destroy = true
@@ -245,7 +322,10 @@ resource "aws_db_instance" "ledger" {
 ```
 
 ```bash
-terraform plan
+# Both commands fail immediately during planning with:
+# "Error: Instance cannot be destroyed"
+terraform destroy
+terraform apply -replace="aws_s3_bucket.terraform_state"
 ```
 
 > **ON THE EXAM:** Any plan containing a destroy of that resource fails, including a replacement forced by an unrelated attribute change.
@@ -262,9 +342,28 @@ terraform plan
 
 * Real protection lives in the provider: deletion flags, and permissions.
 
+```hcl
+# Provider-level protection survives removing the Terraform block
+resource "aws_db_instance" "prod" {
+  identifier          = "orders-prod"
+  engine              = "postgres"
+  instance_class      = "db.r6g.large"
+  deletion_protection = true # Enforced by AWS API, not Terraform config
+
+  lifecycle {
+    prevent_destroy = true
+  }
+}
+```
+
 ```bash
-# Removing the resource from state stops Terraform managing it without destroying the object
-terraform state rm aws_db_instance.ledger
+# Safe workflow to stop managing a resource WITHOUT destroying it in the cloud:
+# 1. Remove it from Terraform state first (or use a `removed` block in TF 1.7+)
+terraform state rm aws_db_instance.prod
+
+# 2. Delete the `resource "aws_db_instance" "prod"` block from your .tf file
+# 3. Verify Terraform no longer plans any action
+terraform plan
 ```
 
 > **ON THE EXAM:** `prevent_destroy` guards against a careless change. It cannot guard against deleting the block, because the guard was in the block.
@@ -282,21 +381,22 @@ terraform state rm aws_db_instance.ledger
 * Ignoring an attribute does not prevent replacement when a different argument still forces one.
 
 ```hcl
-resource "aws_autoscaling_group" "app_asg" {
+resource "aws_autoscaling_group" "web" {
+  name             = "web-asg"
   min_size         = 2
   max_size         = 10
   desired_capacity = 2
 
   tags = {
-    Name        = "app-asg"
-    LastAutoscale = "initial"
+    Environment = "prod"
+    ManagedBy   = "external-scheduler"
   }
 
   lifecycle {
-    # External autoscaling policy manages desired_capacity and the LastAutoscale tag
+    # Ignore external scaling adjustments and a single externally-managed tag
     ignore_changes = [
       desired_capacity,
-      tags["LastAutoscale"],
+      tags["ManagedBy"],
     ]
   }
 }
@@ -317,14 +417,21 @@ resource "aws_autoscaling_group" "app_asg" {
 * Usually a mistake, and a durable one, because the plan will stay clean while reality drifts away.
 
 ```hcl
-resource "aws_instance" "handover_box" {
+resource "aws_instance" "appliance" {
   ami           = "ami-0c55b159cbfafe1f0"
-  instance_type = "t3.micro"
+  instance_type = "t3.large" # Changing this later produces "No changes" in plan!
 
   lifecycle {
+    # Terraform creates and destroys this instance, but ignores all subsequent drift
     ignore_changes = all
   }
 }
+```
+
+```bash
+# Outputs: "No changes. Your infrastructure matches the configuration."
+# Even if instance_type or tags were altered in HCL or in the console.
+terraform plan
 ```
 
 > **ON THE EXAM:** You keep the create and destroy stages and give up the update stage. That is a big trade to make in one word.
@@ -342,22 +449,32 @@ resource "aws_instance" "handover_box" {
 * Inside `count` or `for_each`, you can use `count.index` or `each.key` to reference the matching instance.
 
 ```hcl
-resource "aws_s3_object" "bootstrap_bundle" {
-  bucket  = aws_s3_bucket.artifacts.bucket
-  key     = "bootstrap.sh"
-  content = file("${path.module}/bootstrap.sh")
+resource "aws_s3_object" "bootstrap_script" {
+  bucket = aws_s3_bucket.artifacts.id
+  key    = "bootstrap.sh"
+  source = "${path.module}/bootstrap.sh"
+  etag   = filemd5("${path.module}/bootstrap.sh")
 }
 
-resource "aws_instance" "app_node" {
+resource "aws_instance" "app" {
+  count         = 2
   ami           = "ami-0c55b159cbfafe1f0"
   instance_type = "t3.micro"
 
   lifecycle {
+    # Rebuild the instances whenever the uploaded script's content hash changes
     replace_triggered_by = [
-      aws_s3_object.bootstrap_bundle.id,
+      aws_s3_object.bootstrap_script.etag
     ]
   }
 }
+```
+
+```bash
+# When bootstrap.sh changes, plan shows:
+#   ~ update in-place for aws_s3_object.bootstrap_script
+# -/+ destroy and then create replacement for aws_instance.app[0] and [1]
+terraform plan
 ```
 
 > **ON THE EXAM:** `depends_on` says ‘after’. `replace_triggered_by` says ‘again’. Those are different requests, and questions pair them.
@@ -372,9 +489,16 @@ resource "aws_instance" "app_node" {
 | **`ignore_changes` with `replace_triggered_by`** | The trigger still fires. Ignoring is not immunity | 
 | **`create_before_destroy` with destroy provisioners** | The destroy provisioners do not run at all | 
 
-```bash
-terraform plan
-terraform apply
+```hcl
+resource "aws_instance" "combined_example" {
+  ami           = "ami-0c55b159cbfafe1f0" # ForceNew argument: changing this still replaces!
+  instance_type = "t3.micro"
+
+  lifecycle {
+    ignore_changes       = [tags]
+    replace_triggered_by = [aws_s3_object.bootstrap_script.etag] # Still triggers replacement!
+  }
+}
 ```
 
 > **ON THE EXAM:** These rules are not independent switches. Combinations appear in questions precisely because people assume they are.
