@@ -21,19 +21,19 @@
 * `sensitive = true` never changed any of this. It suppresses display, and nothing more.
 
 ```hcl
-variable "db_password" {
-  type      = string
-  sensitive = true
-}
-
-output "db_password_out" {
-  value     = var.db_password
-  sensitive = true
+output "db_password" {
+  value     = aws_db_instance.main.password
+  sensitive = true # Redacted in CLI output, still plain text in terraform.tfstate
 }
 ```
 
 ```bash
-terraform output -json db_password_out
+# Reveals a sensitive output directly from the state file in plain text
+terraform output -raw db_password
+
+# Saved plan files also store planned values in cleartext
+terraform plan -out=tfplan
+terraform show -json tfplan | jq '.planned_values'
 ```
 
 > **ON THE EXAM:** Three modules made this point separately. It is one problem with one shape, and it has one root: the value was persisted.
@@ -53,20 +53,18 @@ terraform output -json db_password_out
 ```hcl
 terraform {
   backend "s3" {
-    bucket       = "coriander-tfstate-vault"
-    key          = "prod/terraform.tfstate"
-    region       = "eu-central-1"
-    encrypt      = true
-    use_lockfile = true
+    bucket  = "my-org-terraform-state"
+    key     = "prod/network/terraform.tfstate"
+    region  = "eu-central-1"
+    encrypt = true # Protects state at rest, not from authorized readers
   }
 }
 ```
 
 ```bash
-export TF_VAR_db_password="runtime-secret-value"
-terraform plan -out=run.tfplan
-terraform apply run.tfplan
-rm -f run.tfplan
+# Supplying secrets at runtime via environment variables instead of .tfvars files
+export TF_VAR_db_password="SuperSecretPassword123!"
+terraform apply
 ```
 
 > **ON THE EXAM:** These remain correct and remain necessary. They reduce who can see the secret. They never stopped it being written down.
@@ -84,10 +82,16 @@ rm -f run.tfplan
 * An **ephemeral resource** is the fix, and Vault ships them. Same source, no persistence.
 
 ```hcl
-# Data source pattern: value fetched is persisted in state
+# LEGACY PATTERN: Reads from Vault, but persists the secret into terraform.tfstate
 data "vault_kv_secret_v2" "db_creds" {
   mount = "secret"
-  name  = "app/db"
+  name  = "database/prod"
+}
+
+# MODERN PATTERN: Borrows the secret for the run; never written to state or plan
+ephemeral "vault_kv_secret_v2" "db_creds" {
+  mount = "secret"
+  name  = "database/prod"
 }
 ```
 
@@ -107,7 +111,7 @@ data "vault_kv_secret_v2" "db_creds" {
 
 ```hcl
 terraform {
-  required_version = ">= 1.11.0"
+  required_version = ">= 1.12.0"
 }
 ```
 
@@ -126,16 +130,27 @@ terraform {
 * So a token could authenticate a provider, and could not be passed to a normal resource argument.
 
 ```hcl
-variable "short_lived_token" {
+variable "api_token" {
   type      = string
   ephemeral = true
-  sensitive = true
+  sensitive = true # Valid and common: hides from UI AND prevents persistence
 }
 
-output "ephemeral_session_hint" {
-  value     = "token-used-in-run"
+provider "vault" {
+  token = var.api_token # Provider blocks are ephemeral contexts (supported since 1.10)
+}
+
+# Useful in child modules to pass ephemeral values up to a parent module
+output "temp_session_token" {
+  value     = ephemeral.vault_token.session.client_token
   ephemeral = true
 }
+```
+
+```bash
+# Attempting to query an ephemeral output after apply fails because it is not in state
+terraform output temp_session_token
+# Error: Output "temp_session_token" not found
 ```
 
 > **ON THE EXAM:** `sensitive` and `ephemeral` are different arguments answering different questions. A value can be both.
@@ -153,7 +168,14 @@ output "ephemeral_session_hint" {
 * Examples: a generated random password, a fetched secret version, a short-lived token.
 
 ```hcl
-ephemeral "random_password" "db_admin" {
+# 1. Managed resource (creates and tracks infrastructure in state)
+resource "aws_db_instance" "main" { ... }
+
+# 2. Data source (reads existing data and caches it in state)
+data "aws_vpc" "default" { default = true }
+
+# 3. Ephemeral resource (borrows or generates a value for this run only)
+ephemeral "random_password" "db" {
   length           = 24
   special          = true
   override_special = "!#$%&*()-_=+[]{}<>:?"
@@ -175,17 +197,16 @@ ephemeral "random_password" "db_admin" {
 * A plan and an apply are separate phases, so the cycle happens twice across a normal workflow.
 
 ```hcl
-ephemeral "vault_aws_access_credentials" "deployer" {
-  backend = "aws"
-  role    = "terraform-deploy"
+# Dynamic database credentials leased from Vault for the duration of a single phase
+ephemeral "vault_database_secret_backend_static_role" "creds" {
+  backend = "database"
+  name    = "readonly-role"
 }
 
-provider "aws" {
-  region     = "eu-central-1"
-  access_key = ephemeral.vault_aws_access_credentials.deployer.access_key
-  secret_key = ephemeral.vault_aws_access_credentials.deployer.secret_key
-  token      = ephemeral.vault_aws_access_credentials.deployer.security_token
-}
+# Lifecycle during `terraform apply`:
+# 1. Open  -> Terraform requests credentials from Vault
+# 2. Renew -> Renewed automatically if apply runs longer than the lease TTL
+# 3. Close -> Terraform revokes the lease before `terraform apply` exits
 ```
 
 > **ON THE EXAM:** The close step is the part that distinguishes this from just ‘not storing it’. The credential is actively given back.
@@ -199,17 +220,6 @@ provider "aws" {
 | Result stored in state | Nothing stored, ever | 
 | Other resources reference its attributes | Feeds providers and write-only arguments | 
 | Right for configuration you look up | Right for secrets and credentials | 
-
-```hcl
-# Data source: reads non-secret metadata persisted in state
-data "aws_caller_identity" "current" {}
-
-# Ephemeral resource: fetches secret without persisting to plan or state
-ephemeral "vault_kv_secret_v2" "app_secret" {
-  mount = "secret"
-  name  = "app/credentials"
-}
-```
 
 * **The Tiebreaker:** Both read from somewhere else. The difference is entirely about what happens afterwards.
 
@@ -226,14 +236,15 @@ ephemeral "vault_kv_secret_v2" "app_secret" {
 * Not usable with `set` attributes, `set` nested attributes or `set` nested blocks.
 
 ```hcl
-resource "aws_db_instance" "primary" {
-  engine              = "postgres"
-  instance_class      = "db.t3.small"
-  allocated_storage   = 20
-  username            = "admin"
-  password_wo         = ephemeral.random_password.db_admin.result
+resource "aws_db_instance" "app" {
+  identifier     = "prod-app-db"
+  engine         = "postgres"
+  instance_class = "db.t3.micro"
+  username       = "dbadmin"
+
+  # Write-only argument: sent to AWS API, never written to plan or state
+  password_wo         = ephemeral.random_password.db.result
   password_wo_version = 1
-  skip_final_snapshot = true
 }
 ```
 
@@ -252,15 +263,24 @@ resource "aws_db_instance" "primary" {
 * With several write-only arguments on one resource, keep their versions in sync so they update together.
 
 ```hcl
-resource "aws_db_instance" "rotated" {
-  engine              = "postgres"
-  instance_class      = "db.t3.small"
-  allocated_storage   = 20
-  username            = "admin"
-  password_wo         = ephemeral.random_password.db_admin.result
-  password_wo_version = 2 # Increment from 1 to 2 to trigger password rotation
-  skip_final_snapshot = true
+variable "db_password_version" {
+  type    = number
+  default = 1 # Increment to 2 when rotating the password
 }
+
+resource "aws_db_instance" "app" {
+  identifier          = "prod-app-db"
+  engine              = "postgres"
+  instance_class      = "db.t3.micro"
+  username            = "dbadmin"
+  password_wo         = ephemeral.random_password.db.result
+  password_wo_version = var.db_password_version
+}
+```
+
+```bash
+# Trigger a password rotation without destroying the database
+terraform apply -var="db_password_version=2"
 ```
 
 > **ON THE EXAM:** Ephemeral resources run every time, so without the version a password would appear to change on every apply. The version is the brake.
@@ -276,34 +296,37 @@ resource "aws_db_instance" "rotated" {
 4. **04. Use:** Pass it to the database's write-only password argument.
 
 ```hcl
-ephemeral "random_password" "generated" {
-  length  = 20
-  special = true
+# 01. Generate: Ephemeral random password (never persisted)
+ephemeral "random_password" "db" {
+  length  = 32
+  special = false
 }
 
-resource "aws_secretsmanager_secret" "db_pass" {
-  name = "coriander/prod/db-password"
+# 02. Store: Save to AWS Secrets Manager via write-only secret_string_wo
+resource "aws_secretsmanager_secret" "db" {
+  name = "prod/db/master-password"
 }
 
-resource "aws_secretsmanager_secret_version" "db_pass_v1" {
-  secret_id                = aws_secretsmanager_secret.db_pass.id
-  secret_string_wo         = ephemeral.random_password.generated.result
+resource "aws_secretsmanager_secret_version" "db" {
+  secret_id                = aws_secretsmanager_secret.db.id
+  secret_string_wo         = ephemeral.random_password.db.result
   secret_string_wo_version = 1
 }
 
-ephemeral "aws_secretsmanager_secret_version" "fetched" {
-  secret_id  = aws_secretsmanager_secret.db_pass.id
-  version_id = aws_secretsmanager_secret_version.db_pass_v1.version_id
+# 03. Fetch: Retrieve the stored version ephemerally
+ephemeral "aws_secretsmanager_secret_version" "db" {
+  secret_id  = aws_secretsmanager_secret.db.id
+  depends_on = [aws_secretsmanager_secret_version.db]
 }
 
-resource "aws_db_instance" "app" {
+# 04. Use: Pass the retrieved ephemeral secret to the database write-only argument
+resource "aws_db_instance" "main" {
+  identifier          = "prod-db"
   engine              = "postgres"
-  instance_class      = "db.t3.micro"
-  allocated_storage   = 20
-  username            = "app_user"
-  password_wo         = ephemeral.aws_secretsmanager_secret_version.fetched.secret_string
+  instance_class      = "db.t3.medium"
+  username            = "adminuser"
+  password_wo         = ephemeral.aws_secretsmanager_secret_version.db.secret_string
   password_wo_version = 1
-  skip_final_snapshot = true
 }
 ```
 
@@ -321,9 +344,26 @@ resource "aws_db_instance" "app" {
 
 * You also need Terraform 1.11 or later for write-only, and 1.10 for ephemeral resources.
 
+```hcl
+terraform {
+  required_version = ">= 1.11.0" # Minimum for write-only arguments (1.10+ for ephemeral)
+
+  required_providers {
+    aws = {
+      source  = "hashicorp/aws"
+      version = ">= 5.89.0" # Must be recent enough to expose *_wo arguments & ephemeral blocks
+    }
+    random = {
+      source  = "hashicorp/random"
+      version = ">= 3.7.0"
+    }
+  }
+}
+```
+
 ```bash
+# Check installed Terraform CLI version and active provider versions
 terraform version
-terraform init -upgrade
 ```
 
 > **ON THE EXAM:** Two version constraints, on two different pieces of software. The Terraform version and the provider version must both be new enough.
@@ -340,8 +380,9 @@ terraform init -upgrade
 | **A write-only argument's value** | **No**. But its version argument is stored | 
 
 ```bash
-terraform state list
-terraform show
+# Inspect state to verify: password_wo is absent (or null), while password_wo_version is recorded
+terraform state show aws_db_instance.main | grep password
+# password_wo_version = 1
 ```
 
 > **ON THE EXAM:** Five of these six were true before 1.10, and the last two are the whole of what changed.
@@ -359,8 +400,12 @@ terraform show
 * HashiCorp still advises treating state as sensitive data, after all of this.
 
 ```bash
-terraform plan
-terraform apply
+# 1. Switch configuration from `password` to `password_wo` and increment version
+# 2. Apply to rotate the password upstream and stop writing it to future state snapshots
+terraform apply -var="db_password_version=2"
+
+# 3. Verify the latest state snapshot no longer contains the plain-text secret
+terraform state pull | grep -i "password"
 ```
 
 > **ON THE EXAM:** A secret in state is exposed the moment it is written. Nothing added later un-writes it, which is the same logic as a Git commit.
@@ -375,8 +420,6 @@ terraform apply
 | Pass a secret to a normal resource | A write-only argument on that resource | 
 | Change the stored secret deliberately | Increment the write-only version argument | 
 | Protect what is already in state | Rotate it. Nothing else works | 
-
-> **ON THE EXAM:** `sensitive` and `ephemeral` are not alternatives. One controls display, the other controls persistence, and a value can be both.
 
 ## 16. Worked Scenarios
 
