@@ -17,11 +17,6 @@
 | **Postcondition** | After the enclosing block is provisioned. **Blocks** | 
 | **Check block** | Last step of plan or apply. **Warns**, and continues | 
 
-```bash
-terraform validate
-terraform plan
-```
-
 > **ON THE EXAM:** Three halt the operation. The `check` block is the deliberate exception, and that is the distinction questions turn on.
 
 ## 2. Variable Validation
@@ -37,15 +32,35 @@ terraform plan
 * It cannot see resource attributes, because no resources exist when variables are evaluated.
 
 ```hcl
-variable "instance_port" {
-  type    = number
-  default = 8443
+variable "environment" {
+  type        = string
+  description = "Target deployment environment."
 
   validation {
-    condition     = var.instance_port > 1024 && var.instance_port < 65535
-    error_message = "The instance_port must be an unprivileged port between 1025 and 65534."
+    condition     = contains(["dev", "staging", "prod"], var.environment)
+    error_message = "The environment must be one of: dev, staging, or prod."
   }
 }
+
+variable "cidr_block" {
+  type        = string
+  description = "VPC CIDR block."
+
+  validation {
+    condition     = can(cidrhost(var.cidr_block, 0))
+    error_message = "The cidr_block must be a valid IPv4 CIDR notation (e.g., 10.0.0.0/16)."
+  }
+
+  validation {
+    condition     = tonumber(split("/", var.cidr_block)[1]) <= 24
+    error_message = "The cidr_block prefix length must be /24 or larger to ensure sufficient IP addresses."
+  }
+}
+```
+
+```bash
+# Test variable validation immediately during plan without touching cloud APIs
+terraform plan -var="environment=production" -var="cidr_block=10.0.0.0/28"
 ```
 
 > **ON THE EXAM:** Validation runs earliest and therefore knows least. Anything requiring real infrastructure has to be a precondition instead.
@@ -72,9 +87,10 @@ variable "log_bucket_name" {
   type    = string
   default = ""
 
+  # Valid in Terraform 1.9+: referencing another input variable
   validation {
     condition     = !var.enable_logging || length(trimspace(var.log_bucket_name)) > 0
-    error_message = "When enable_logging is true, log_bucket_name must be set to a non-empty bucket name."
+    error_message = "A non-empty log_bucket_name must be supplied when enable_logging is true."
   }
 }
 ```
@@ -94,13 +110,12 @@ variable "log_bucket_name" {
 * A message reading `invalid value` wastes the mechanism entirely.
 
 ```hcl
-variable "environment" {
-  type    = string
-  default = "dev"
+variable "instance_count" {
+  type = number
 
   validation {
-    condition     = contains(["dev", "stage", "prod"], var.environment)
-    error_message = "Received environment \"${var.environment}\"; set it to one of dev, stage, or prod."
+    condition     = var.instance_count >= 2 && var.instance_count <= 10
+    error_message = "Invalid instance_count (${var.instance_count}). Value must be between 2 and 10 for high availability."
   }
 }
 ```
@@ -120,19 +135,24 @@ variable "environment" {
 * The classic use: checking a looked-up image, subnet or certificate is suitable before building on it.
 
 ```hcl
-data "aws_ami" "arm_ubuntu" {
+data "aws_ami" "app" {
   most_recent = true
-  owners      = ["099720109477"]
+  owners      = ["self"]
+
+  filter {
+    name   = "name"
+    values = [var.ami_name_filter]
+  }
 }
 
-resource "aws_instance" "arm_worker" {
-  ami           = data.aws_ami.arm_ubuntu.id
-  instance_type = "t4g.small"
+resource "aws_instance" "web" {
+  ami           = data.aws_ami.app.id
+  instance_type = "t4g.micro"
 
   lifecycle {
     precondition {
-      condition     = data.aws_ami.arm_ubuntu.architecture == "arm64"
-      error_message = "AMI ${data.aws_ami.arm_ubuntu.id} has architecture ${data.aws_ami.arm_ubuntu.architecture}; select an arm64 image."
+      condition     = data.aws_ami.app.architecture == "arm64"
+      error_message = "Selected AMI (${data.aws_ami.app.id}) has architecture '${data.aws_ami.app.architecture}', but t4g instances require 'arm64'."
     }
   }
 }
@@ -153,13 +173,24 @@ resource "aws_instance" "arm_worker" {
 * Useful on a data source too, asserting that what was read is fit to use.
 
 ```hcl
-resource "aws_s3_bucket" "private_data" {
-  bucket = "coriander-private-data"
+resource "aws_eip" "nat" {
+  domain = "vpc"
 
   lifecycle {
     postcondition {
-      condition     = self.bucket != ""
-      error_message = "Expected created bucket name to be non-empty, got \"${self.bucket}\"."
+      condition     = self.public_ip != null && self.public_ip != ""
+      error_message = "The Elastic IP (${self.id}) failed to allocate a valid public IPv4 address."
+    }
+  }
+}
+
+data "aws_subnet" "selected" {
+  id = var.subnet_id
+
+  lifecycle {
+    postcondition {
+      condition     = self.map_public_ip_on_launch == false
+      error_message = "Subnet ${self.id} automatically assigns public IPs. Private workloads require a private subnet."
     }
   }
 }
@@ -177,25 +208,6 @@ resource "aws_s3_bucket" "private_data" {
 | Nothing is created if it fails | The object exists before it fails | 
 | Checks inputs and other objects | Checks the result | 
 
-```hcl
-# Precondition checks upstream assumptions before creation; postcondition checks self after creation
-resource "aws_vpc" "checked" {
-  cidr_block = "10.30.0.0/16"
-
-  lifecycle {
-    precondition {
-      condition     = cidrnetmask("10.30.0.0/16") == "255.255.0.0"
-      error_message = "Expected a /16 CIDR block."
-    }
-
-    postcondition {
-      condition     = self.cidr_block == "10.30.0.0/16"
-      error_message = "VPC CIDR ended up as ${self.cidr_block} instead of 10.30.0.0/16."
-    }
-  }
-}
-```
-
 * **The Tiebreaker:** Where both would work, prefer the precondition. Failing before creation is cheaper than failing after it.
 
 ## 8. Where Each One Is Allowed
@@ -211,14 +223,13 @@ resource "aws_vpc" "checked" {
 * **`check`:** a top-level block in the configuration, not nested in anything.
 
 ```hcl
-output "service_endpoint" {
-  value = aws_instance.arm_worker.private_ip
+output "api_endpoint" {
+  value       = "https://${aws_lb.api.dns_name}/v1"
+  description = "The HTTPS endpoint for the API load balancer."
 
-  lifecycle {
-    precondition {
-      condition     = aws_instance.arm_worker.private_ip != ""
-      error_message = "Service endpoint IP was empty before returning output."
-    }
+  precondition {
+    condition     = startswith(aws_lb.api.dns_name, "internal-") == false
+    error_message = "Refusing to export an internal load balancer DNS name (${aws_lb.api.dns_name}) as a public API endpoint."
   }
 }
 ```
@@ -239,13 +250,14 @@ output "service_endpoint" {
 
 ```hcl
 check "health_endpoint" {
-  data "http" "app_health" {
-    url = "https://app.example.com/healthz"
+  # Scoped data source: accessible only inside this check block
+  data "http" "api_health" {
+    url = "https://${aws_lb.api.dns_name}/healthz"
   }
 
   assert {
-    condition     = data.http.app_health.status_code == 200
-    error_message = "Health check returned HTTP ${data.http.app_health.status_code} instead of 200."
+    condition     = data.http.api_health.status_code == 200
+    error_message = "Health check failed for ${data.http.api_health.url} with HTTP status ${data.http.api_health.status_code}."
   }
 }
 ```
@@ -265,8 +277,14 @@ check "health_endpoint" {
 * HCP Terraform builds continuous validation on `check` blocks, re-running them on a schedule (Module 23).
 
 ```bash
-terraform plan
-terraform apply
+# Running apply when a check block assertion fails exits with code 0 (success) and prints a Warning:
+terraform apply -auto-approve
+# Apply complete! Resources: 1 added, 0 changed, 0 destroyed.
+#
+# Warning: Check block assertion failed
+#   on main.tf line 48, in check "health_endpoint":
+#   48:     condition = data.http.api_health.status_code == 200
+# Health check failed for https://api.example.com/healthz with HTTP status 503.
 ```
 
 > **ON THE EXAM:** If a scenario says the deployment must be stopped, a `check` block is the wrong answer no matter how well the condition fits.
@@ -284,8 +302,9 @@ terraform apply
 * Check block results surface as warnings in output, and HCP Terraform tracks them over time.
 
 ```bash
-terraform show
-terraform state list
+# Inspect state using supported CLI commands rather than reading terraform.tfstate manually
+terraform state show aws_eip.nat
+terraform show -json | jq '.values.root_module.resources[] | select(.address=="aws_eip.nat")'
 ```
 
 > **ON THE EXAM:** The result is stored, the rule is not. A condition removed from configuration leaves no trace of what it once asserted.
@@ -301,12 +320,6 @@ terraform state list
 * That separation is the whole point of governance (Module 23 covers it).
 
 * Use conditions for correctness. Use policy for enforcement across teams.
-
-```bash
-# Conditions live inside .tf configuration files; policy-as-code is enforced externally in pipelines/HCP Terraform
-terraform validate
-terraform plan -out=tfplan
-```
 
 > **ON THE EXAM:** A condition is a module author's assertion about their own code. A policy is an organisation's rule about everybody's code.
 
@@ -350,6 +363,15 @@ The requirement is explicit: the warning must appear in the run output, and it m
 
 * **B | A `check` block (CORRECT):** A failed assertion reports a warning and the operation continues, which is exactly the stated requirement.
 
+```hcl
+check "tls_certificate_expiry" {
+  assert {
+    condition     = timecmp(tls_self_signed_cert.app.validity_end_time, timeadd(timestamp(), "720h")) > 0
+    error_message = "TLS certificate expires on ${tls_self_signed_cert.app.validity_end_time} (within 30 days)."
+  }
+}
+```
+
 * **C | Variable validation:** Runs when variables are set, before any resource exists, so it cannot see a certificate's expiry date. It would also block.
 
 * **D | Preconditions everywhere:** Blocks, and multiplies the problem across every consumer. The certificate would take the whole configuration down with it.
@@ -380,6 +402,23 @@ A senior engineer says variable validation cannot reference another variable, an
 * **A | Approve the workaround:** It was the documented pattern, before 1.9. On 1.12 it adds a placeholder resource to state for no benefit.
 
 * **B | Use cross-object validation (CORRECT):** Since 1.9, validation conditions may reference other input variables, data sources and local values.
+
+```hcl
+variable "enable_logging" {
+  type    = bool
+  default = false
+}
+
+variable "log_bucket_name" {
+  type    = string
+  default = ""
+
+  validation {
+    condition     = !var.enable_logging || var.log_bucket_name != ""
+    error_message = "log_bucket_name cannot be empty when enable_logging is set to true."
+  }
+}
+```
 
 * **C | A `check` block:** Warns rather than blocks, so an invalid combination would deploy anyway. It also runs last, long after the damage.
 
@@ -412,6 +451,20 @@ The author wants a clear message before anything is created.
 
 * **B | Precondition on the instance (CORRECT):** By then the data source has been read, so the architecture is knowable, and failing here creates nothing.
 
+```hcl
+resource "aws_instance" "arm_worker" {
+  ami           = data.aws_ami.selected.id
+  instance_type = "t4g.medium"
+
+  lifecycle {
+    precondition {
+      condition     = data.aws_ami.selected.architecture == "arm64"
+      error_message = "AMI ${data.aws_ami.selected.id} uses '${data.aws_ami.selected.architecture}', but this module requires 'arm64'."
+    }
+  }
+}
+```
+
 * **C | Postcondition with `self`:** Runs after the instance is provisioned. The stated requirement is a clear message before anything is created.
 
 * **D | A `check` block:** Runs last and only warns, so the wrong instances would be built and the operation would succeed.
@@ -442,6 +495,24 @@ Three weeks later, a bucket is deployed with public access. The pipeline run tha
 * **A | Condition was wrong:** The warning is in the log, which means the assertion evaluated false and fired correctly. The mechanism worked; the choice of mechanism did not.
 
 * **B | Checks warn, conditions block (CORRECT):** A failed assertion reports a warning and the operation continues. Enforcement requires a mechanism that halts.
+
+```hcl
+resource "aws_s3_bucket_public_access_block" "this" {
+  bucket = aws_s3_bucket.this.id
+
+  block_public_acls       = var.block_public_acls
+  block_public_policy     = var.block_public_policy
+  ignore_public_acls      = var.ignore_public_acls
+  restrict_public_buckets = var.restrict_public_buckets
+
+  lifecycle {
+    precondition {
+      condition     = var.block_public_acls && var.block_public_policy && var.ignore_public_acls && var.restrict_public_buckets
+      error_message = "All public access block settings must be enabled for shared module buckets."
+    }
+  }
+}
+```
 
 * **C | Only run during plan:** False. A `check` block executes as the last step of plan and of apply. Both were unaffected because warnings never block.
 
