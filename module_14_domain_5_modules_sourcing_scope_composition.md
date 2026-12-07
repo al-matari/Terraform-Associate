@@ -20,14 +20,20 @@
 
 * So a module is not a special file or a keyword. It is a directory, viewed from outside.
 
-```hcl
-# Calling a child module from the root module directory
-module "network" {
-  source = "./modules/network"
-}
+```text
+project-root/              # <-- Root module (where you run terraform commands)
+├── main.tf
+├── variables.tf
+└── modules/
+    └── network/           # <-- Child module (ignored unless called via a module block)
+        ├── main.tf
+        ├── variables.tf
+        └── outputs.tf
 ```
 
 ```bash
+# Running Terraform in project-root makes it the root module
+cd project-root
 terraform init
 terraform plan
 ```
@@ -47,14 +53,29 @@ terraform plan
 * Changing `source` requires `terraform init` again. Module installation is one of `init`'s three jobs.
 
 ```hcl
-module "vpc" {
-  source  = "terraform-aws-modules/vpc/aws"
-  version = "~> 5.8"
+module "web_cluster" {
+  # Required argument
+  source  = "terraform-aws-modules/ec2-instance/aws"
+  
+  # Optional meta-argument (registry sources only)
+  version = "~> 5.0"
 
-  # Module input variables passed directly as arguments
-  name = "coriander-prod-vpc"
-  cidr = "10.0.0.0/16"
+  # Meta-arguments available on module blocks
+  count      = 1
+  depends_on = [aws_vpc.main]
+  providers = {
+    aws = aws.west
+  }
+
+  # All other arguments map directly to input variables in the child module
+  name          = "web-server"
+  instance_type = "t3.micro"
 }
+```
+
+```bash
+# Required whenever you add a module or modify its 'source' argument
+terraform init
 ```
 
 > **ON THE EXAM:** `count`, `for_each`, `depends_on` and `providers` are also available on a `module` block. Everything else is an input variable.
@@ -71,13 +92,36 @@ module "vpc" {
 | **HTTP URLs, S3 and GCS buckets** | Archive files fetched over HTTP or from object storage |
 
 ```hcl
-module "from_registry" {
-  source  = "terraform-aws-modules/security-group/aws"
-  version = "5.1.2"
+# 1. Local path
+module "local_net" {
+  source = "./modules/network"
 }
 
-module "from_git" {
-  source = "git::https://github.com/example/tf-modules.git//iam?ref=v1.4.0"
+# 2. Public Terraform Registry
+module "public_vpc" {
+  source  = "terraform-aws-modules/vpc/aws"
+  version = "5.5.1"
+}
+
+# 3. Private Registry
+module "private_vpc" {
+  source  = "app.terraform.io/acme-corp/vpc/aws"
+  version = "1.2.0"
+}
+
+# 4. GitHub Shorthand
+module "gh_module" {
+  source = "github.com/acme-corp/terraform-aws-s3?ref=v1.0.0"
+}
+
+# 5. Generic Git
+module "git_module" {
+  source = "git::https://git.internal.corp/infra/rds.git?ref=v2.4.1"
+}
+
+# 6. S3 Bucket Archive
+module "s3_module" {
+  source = "s3::https://s3-eu-west-1.amazonaws.com/acme-tf-modules/redis.zip"
 }
 ```
 
@@ -96,10 +140,24 @@ module "from_git" {
 * So no `version` argument, and no copy in the modules cache. Whatever is on disk is what runs.
 
 ```hcl
-# Relative local path: read directly from disk on every plan
-module "local_service" {
-  source = "./modules/service"
+# CORRECT: Leading './' signals a local filesystem path
+module "app_security" {
+  source = "./modules/security-group"
 }
+
+# INCORRECT: Missing './' causes Terraform to treat this as a registry lookup
+module "broken_security" {
+  source = "modules/security-group"
+}
+```
+
+```bash
+# Inspecting the module manifest shows local modules point directly to source disk paths
+cat .terraform/modules/modules.json
+# {"Modules":[{"Key":"","Source":"","Dir":"."},{"Key":"app_security","Source":"./modules/security-group","Dir":"modules/security-group"}]}
+
+# Editing ./modules/security-group/main.tf takes effect immediately without re-running init
+terraform plan
 ```
 
 > **ON THE EXAM:** The leading dot-slash is not decoration. Without it the string is a registry address, and that is a whole different lookup.
@@ -117,15 +175,20 @@ module "local_service" {
 * Relative paths are portable. Absolute ones work on your laptop and nowhere else.
 
 ```hcl
-# Treated as remote/cached rather than a live local path:
-# module "bad_local_path" {
-#   source = "/opt/terraform/modules/service"
-# }
+# ANTI-PATTERN: Absolute path behaves like a remote download, not a live local directory
+module "shared_db" {
+  source = "/Users/alex/projects/terraform/modules/database"
+}
 ```
 
 ```bash
-# Re-run init if a cached/non-relative module source changes
-terraform init -upgrade
+# Terraform copies the directory into .terraform/modules/shared_db during init
+terraform init
+
+# If you edit /Users/alex/projects/terraform/modules/database/main.tf:
+terraform plan   # <-- Does NOT see your edits!
+terraform init   # <-- Required to recopy the updated files into .terraform/modules/
+terraform plan   # <-- Now sees your edits
 ```
 
 > **ON THE EXAM:** Two things that look like local paths, and only one behaves like one. The relative prefix is what triggers the local behaviour.
@@ -143,18 +206,26 @@ terraform init -upgrade
 * Without `ref`, you get the default branch, whatever it happens to contain today.
 
 ```hcl
-module "public_mod" {
-  source  = "terraform-aws-modules/rds/aws"
-  version = "~> 6.5"
+# Public Registry: <NAMESPACE>/<NAME>/<PROVIDER>
+module "consul" {
+  source  = "hashicorp/consul/aws"
+  version = "~> 0.11.0"
 }
 
-module "private_mod" {
-  source  = "app.terraform.io/coriander/database/aws"
-  version = "~> 2.1"
+# Private Registry: <HOSTNAME>/<NAMESPACE>/<NAME>/<PROVIDER>
+module "internal_app" {
+  source  = "tfe.acme.internal/platform/app-service/aws"
+  version = "2.1.0"
 }
 
-module "pinned_git_mod" {
-  source = "git::https://git.coriander.internal/platform/modules.git?ref=v3.0.0"
+# GitHub shorthand (no git:: needed) with tag ref
+module "github_pinned" {
+  source = "github.com/hashicorp/example?ref=v1.2.0"
+}
+
+# Generic Git with git:: prefix and commit SHA ref
+module "git_pinned" {
+  source = "git::https://example.com/vpc.git?ref=51d462976d84fdea54b47d80dcabbf680badcdb8"
 }
 ```
 
@@ -173,8 +244,20 @@ module "pinned_git_mod" {
 * HashiCorp recommends putting each reusable module in the root of its own repository where possible.
 
 ```hcl
-module "monorepo_module" {
-  source = "git::https://github.com/coriander/infra-modules.git//modules/eks?ref=v1.2.0"
+# Monorepo structure:
+# repo-root/
+# └── modules/
+#     ├── networking/
+#     └── compute/
+
+# CORRECT: Repository URL -> '//' -> sub-directory path -> '?ref=' query parameter
+module "monorepo_networking" {
+  source = "git::https://git.acme.io/infra-monorepo.git//modules/networking?ref=v1.4.0"
+}
+
+# INCORRECT: Query parameter placed before the '//' sub-directory separator
+module "broken_monorepo" {
+  source = "git::https://git.acme.io/infra-monorepo.git?ref=v1.4.0//modules/networking"
 }
 ```
 
@@ -192,8 +275,9 @@ module "monorepo_module" {
 | `git::https://git.acme.io/tf.git//vpc?ref=v2.1` | Git, sub-directory `vpc`, pinned to tag `v2.1` |
 
 ```bash
+# See what Terraform resolved and where each module is cached on disk
 terraform init
-terraform providers
+ls -la .terraform/modules/
 ```
 
 > **ON THE EXAM:** The last row shows the full ordering: package, then double slash and path, then the `ref` argument.
@@ -211,15 +295,21 @@ terraform providers
 * The deciding question: is this shared beyond this repository?
 
 ```hcl
-# Within one repository: relative path
-module "internal_helper" {
-  source = "./modules/internal_helper"
+# Single repository reuse -> Use a relative local path
+module "frontend_service" {
+  source = "./modules/ecs-service"
+  name   = "frontend"
 }
 
-# Shared across repositories: registry with version constraint
-module "shared_platform_db" {
-  source  = "app.terraform.io/coriander/postgres/aws"
-  version = "~> 1.4"
+module "backend_service" {
+  source = "./modules/ecs-service"
+  name   = "backend"
+}
+
+# Multi-repository / cross-team sharing -> Use a module registry with version constraints
+module "org_vpc" {
+  source  = "app.terraform.io/acme/vpc/aws"
+  version = "~> 3.0"
 }
 ```
 
@@ -238,18 +328,31 @@ module "shared_platform_db" {
 * A module’s variable descriptions and output descriptions are its documentation. The registry publishes them.
 
 ```hcl
+# --- Child Module: ./modules/network/variables.tf ---
+variable "cidr_block" {
+  description = "The IPv4 CIDR block for the VPC."
+  type        = string
+}
+
+# --- Child Module: ./modules/network/outputs.tf ---
+output "vpc_id" {
+  description = "The ID of the created VPC."
+  value       = aws_vpc.this.id
+}
+
+# --- Root Module: ./main.tf ---
 module "network" {
-  source = "./modules/network"
-  cidr   = "10.20.0.0/16"
+  source     = "./modules/network"
+  cidr_block = "10.0.0.0/16" # Sets input variable
 }
 
 module "compute" {
-  source    = "./modules/compute"
-  subnet_id = module.network.private_subnet_id
+  source = "./modules/compute"
+  vpc_id = module.network.vpc_id # Chains output from 'network' into 'compute'
 }
 
-output "compute_endpoint" {
-  value = module.compute.endpoint
+output "deployed_vpc_id" {
+  value = module.network.vpc_id # Exposes child output from root module
 }
 ```
 
@@ -268,21 +371,34 @@ output "compute_endpoint" {
 * Aliased provider configurations are not inherited and must be passed with the `providers` meta-argument.
 
 ```hcl
+# --- Root Module: ./providers.tf ---
 provider "aws" {
-  region = "eu-central-1"
+  region = "us-east-1" # Default provider (inherited automatically by child modules)
 }
 
 provider "aws" {
   alias  = "dr"
-  region = "eu-west-1"
+  region = "us-west-2" # Aliased provider (NOT inherited automatically)
 }
 
-module "replicated_store" {
-  source = "./modules/store"
+# --- Child Module: ./modules/replica/versions.tf ---
+terraform {
+  required_providers {
+    aws = {
+      source                = "hashicorp/aws"
+      configuration_aliases = [aws.backup] # Declares that this module expects an aliased provider
+    }
+  }
+}
 
-  # Default provider is inherited; aliased provider is explicitly passed
+# --- Root Module: ./main.tf ---
+module "replica" {
+  source = "./modules/replica"
+
+  # Explicitly map root providers to child provider names
   providers = {
-    aws.dr = aws.dr
+    aws        = aws    # Default provider
+    aws.backup = aws.dr # Aliased provider passed explicitly
   }
 }
 ```
@@ -302,15 +418,31 @@ module "replicated_store" {
 * Deep nesting also makes plan output harder to read, as addresses grow.
 
 ```hcl
-# Flat composition in root: network feeds app directly rather than nesting app inside network
-module "network" {
-  source = "./modules/network"
+# RECOMMENDED: Flat composition in the root module
+module "vpc" {
+  source = "./modules/vpc"
+  cidr   = "10.0.0.0/16"
+}
+
+module "database" {
+  source     = "./modules/rds"
+  subnet_ids = module.vpc.private_subnets
 }
 
 module "app" {
-  source = "./modules/app"
-  vpc_id = module.network.vpc_id
+  source      = "./modules/ecs"
+  subnet_ids  = module.vpc.public_subnets
+  db_endpoint = module.database.endpoint
 }
+```
+
+```bash
+# Flat composition produces clean, readable resource addresses in plan/state:
+# module.vpc.aws_vpc.main
+# module.app.aws_ecs_service.this
+
+# Deep nesting produces unwieldy addresses and pass-through boilerplate:
+# module.platform.module.compute_tier.module.ecs_cluster.aws_ecs_service.this
 ```
 
 > **ON THE EXAM:** The cost of nesting is not performance. It is that every layer becomes a place where a value must be declared and forwarded.
@@ -327,10 +459,23 @@ module "app" {
 
 * The registry reads this structure to generate documentation automatically.
 
-```bash
-ls -la modules/network
-terraform validate
-terraform fmt -check -recursive
+```text
+terraform-aws-s3-bucket/
+├── README.md
+├── LICENSE
+├── main.tf
+├── variables.tf
+├── outputs.tf
+├── modules/
+│   └── bucket-policy/
+│       ├── main.tf
+│       ├── variables.tf
+│       └── outputs.tf
+└── examples/
+    ├── basic/
+    │   └── main.tf
+    └── complete/
+        └── main.tf
 ```
 
 > **ON THE EXAM:** Filenames still carry no meaning to Terraform. They carry meaning to the registry, to tooling, and to the next person.
@@ -348,9 +493,38 @@ terraform fmt -check -recursive
 * The test: does calling this module save the caller from knowing something they would otherwise need to know?
 
 ```hcl
-# Prefer calling a resource directly when no decision or multi-resource composition is encapsulated
-resource "aws_s3_bucket" "direct_bucket" {
-  bucket = "coriander-single-use-bucket"
+# ANTI-PATTERN: Thin pass-through wrapper around a single resource
+variable "bucket_name" { type = string }
+variable "acl"         { type = string }
+
+resource "aws_s3_bucket" "this" {
+  bucket = var.bucket_name
+  acl    = var.acl
+}
+
+# GOOD MODULE: Encapsulates organizational standards across multiple resources
+resource "aws_s3_bucket" "this" {
+  bucket = "${var.team}-${var.purpose}-data"
+}
+
+resource "aws_s3_bucket_versioning" "this" {
+  bucket = aws_s3_bucket.this.id
+  versioning_configuration { status = "Enabled" }
+}
+
+resource "aws_s3_bucket_server_side_encryption_configuration" "this" {
+  bucket = aws_s3_bucket.this.id
+  rule {
+    apply_server_side_encryption_by_default { sse_algorithm = "AES256" }
+  }
+}
+
+resource "aws_s3_bucket_public_access_block" "this" {
+  bucket                  = aws_s3_bucket.this.id
+  block_public_acls       = true
+  block_public_policy     = true
+  ignore_public_acls      = true
+  restrict_public_buckets = true
 }
 ```
 
@@ -400,6 +574,14 @@ She edits the module, reruns plan, and sees no change. Running init again picks 
 
 * **D | Only apply reinstalls:** Neither plan nor apply installs modules. Installation is one of `init`'s three jobs, which is exactly why `init` fixed it.
 
+```hcl
+# Fix: Replace the absolute path with a relative path
+module "networking" {
+  # source = "/home/dev/work/modules/networking" # <-- Cached on init
+  source   = "../modules/networking"              # <-- Read live on every plan
+}
+```
+
 > **THE SIGNAL:** Change the source to a relative path and the fast edit-and-plan loop returns. One character of prefix decides the behaviour.
 
 ### Worked Scenario 2 of 4
@@ -428,6 +610,14 @@ Nine teams across four repositories all deploy a similar service. Each repositor
 * **C | A copying script:** Automates the divergence rather than removing it. Every repository still holds its own copy, now with a script to maintain as well.
 
 * **D | Merge into a monorepo:** Restructures four teams' repositories to solve a distribution problem. It also removes their ability to adopt changes independently.
+
+```hcl
+# Each team upgrades on their own schedule using version constraints
+module "service" {
+  source  = "app.terraform.io/acme-platform/service/aws"
+  version = "~> 2.1.0"
+}
+```
 
 > **THE SIGNAL:** The phrase ‘controlled adoption’ is the tell. Only a versioned source lets a team choose when to take a change.
 
@@ -459,6 +649,14 @@ A pipeline run in a fresh working directory now produces a plan proposing change
 * **C | Stale state on the laptop:** Both environments share the same remote state. What differs is the module code each has installed, which state knows nothing about.
 
 * **D | Always use `-upgrade`:** Would guarantee everyone tracks the moving branch, making the problem universal rather than intermittent.
+
+```hcl
+# Fix: Pin the Git source to an immutable tag or commit hash via ?ref=
+module "core_infra" {
+  # source = "git::https://git.acme.io/core.git"           # <-- Tracks moving default branch
+  source   = "git::https://git.acme.io/core.git?ref=v3.2.0" # <-- Pinned to tag v3.2.0
+}
+```
 
 > **THE SIGNAL:** Module 3's finding, arriving as an incident. Providers are locked and modules never were, so an unpinned module is genuinely unpinned.
 
@@ -506,5 +704,12 @@ A reviewer is asked whether this should be published to the private registry.
 * **Nothing crosses the boundary except inputs and outputs**, apart from default provider configurations.
 
 * **A Git source with no `ref` is unpinned**, and the lock file will not save you.
+
+```bash
+# Key CLI commands for working with modules:
+terraform init            # Downloads/installs remote & absolute-path modules into .terraform/modules
+terraform init -upgrade   # Updates modules to the newest versions allowed by version constraints
+terraform get             # Downloads and updates modules without initializing backends or providers
+```
 
 > **ON THE EXAM:** A module should encapsulate a decision. Eleven pass-through variables around one resource encapsulates nothing.
