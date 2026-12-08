@@ -2,9 +2,9 @@
 
 **When reality moves, when you move things, and the blocks that put state changes into code.**
 
-| Domain | Course Weight | Module | 
-| ----- | ----- | ----- | 
-| Domain 6 of 8 | 12% | Module 17 of 27 | 
+| Domain | Course Weight | Module |
+| ----- | ----- | ----- |
+| Domain 6 of 8 | 12% | Module 17 of 27 |
 
 > *"The refactoring blocks move state manipulation into your configuration, where a plan describes it and review catches it."*
 
@@ -20,23 +20,35 @@
 
 * Causes are usually mundane: an incident fix, a console click, or another tool with write access.
 
-```bash
-# Standard plan refreshes state against real infrastructure first
-terraform plan
+```text
+# Example output during a normal `terraform plan` when a tag was added manually in the console:
+Note: Objects have changed outside of Terraform
 
+Terraform detected the following changes made outside of Terraform since the
+last "terraform apply" which may have affected this plan:
+
+  # aws_instance.web has changed
+  ~ resource "aws_instance" "web" {
+        id   = "i-0a1b2c3d4e5f67890"
+      ~ tags = {
+          + "EmergencyFix" = "true"
+            "Name"         = "web-server"
+        }
+        # (12 unchanged attributes hidden)
+    }
 ```
 
 > **ON THE EXAM:** Module 4 said a plan has three inputs. Drift is the gap between two of them, and the plan is the gap between the other two.
 
 ## 2. Two Comparisons, Two Meanings
 
-| Configuration Against State | State Against Reality | 
-| ----- | ----- | 
-| **The plan** | **The drift** | 
-| What you asked for, versus what exists | What Terraform believed, versus what is true | 
-| Resolved by applying | Resolved by refreshing, or by reverting | 
-| Shown as creates, updates, destroys | Shown under ‘changes outside of Terraform’ | 
-| This is the normal workflow | This is what refresh-only mode isolates | 
+| Configuration Against State | State Against Reality |
+| ----- | ----- |
+| **The plan** | **The drift** |
+| What you asked for, versus what exists | What Terraform believed, versus what is true |
+| Resolved by applying | Resolved by refreshing, or by reverting |
+| Shown as creates, updates, destroys | Shown under ‘changes outside of Terraform’ |
+| This is the normal workflow | This is what refresh-only mode isolates |
 
 * **The Tiebreaker:** A plan showing no changes with a long drift section is not a quiet day. It means reality moved and nothing has decided what to do.
 
@@ -53,12 +65,14 @@ terraform plan
 * It replaced the deprecated `terraform refresh` command, which did this with no preview and no prompt.
 
 ```bash
-# Preview drift (state vs. real infrastructure) with no resource changes proposed
+# 1. Preview what changed in reality compared to state (safe, read-only)
 terraform plan -refresh-only
 
-# Update state to match reality after reviewing and approving
+# 2. Update the state file to match reality (prompts for interactive approval)
 terraform apply -refresh-only
 
+# DEPRECATED: Immediately overwrote state without a preview or confirmation prompt
+# terraform refresh
 ```
 
 > **ON THE EXAM:** Refresh-only accepts reality. A normal apply overrules it. Those are opposite responses to the same finding.
@@ -76,13 +90,13 @@ terraform apply -refresh-only
 * So adopt and codify usually go together. Accept the change, then write it down.
 
 ```bash
-# 1. Revert drift: apply configuration as-is to restore desired state
+# Option 1: Revert reality back to what is in your .tf files
 terraform apply
 
-# 2. Adopt drift into state, then update .tf files (codify) and run a normal plan
+# Option 2 & 3: Adopt into state, then codify in .tf files
 terraform apply -refresh-only
-terraform plan
-
+# (Next, manually update the .tf file to include the manual change, e.g., allocated_storage = 100)
+terraform plan   # Verify: "No changes. Your infrastructure matches the configuration."
 ```
 
 > **ON THE EXAM:** Only a human can decide which of these is right. Everything else about drift handling can be automated.
@@ -100,9 +114,21 @@ terraform plan
 * HCP Terraform automates the detection side as drift detection and health assessments. Module 23.
 
 ```bash
-# Exit codes: 0 = no drift, 1 = error, 2 = drift detected
-terraform plan -refresh-only -detailed-exitcode
+#!/usr/bin/env bash
+# Example CI/CD scheduled drift detection script
 
+terraform plan -refresh-only -detailed-exitcode -input=false
+EXIT_CODE=$?
+
+if [ $EXIT_CODE -eq 0 ]; then
+  echo "No drift detected."
+elif [ $EXIT_CODE -eq 1 ]; then
+  echo "Error running Terraform plan."
+  exit 1
+elif [ $EXIT_CODE -eq 2 ]; then
+  echo "ALERT: Infrastructure drift detected! Notifying team..."
+  # Trigger Slack/PagerDuty alert here
+fi
 ```
 
 > **ON THE EXAM:** Refresh-only plus detailed exit code is the whole detector. It is safe to schedule because it cannot change infrastructure.
@@ -119,17 +145,50 @@ terraform plan -refresh-only -detailed-exitcode
 
 * That means they go through code review, which is the whole reason they exist.
 
+```hcl
+# 1. Rename / restructure (Terraform 1.1+)
+moved {
+  from = aws_instance.old_name
+  to   = aws_instance.new_name
+}
+
+# 2. Adopt existing infrastructure (Terraform 1.5+)
+import {
+  to = aws_s3_bucket.existing
+  id = "my-existing-production-bucket"
+}
+
+# 3. Stop managing infrastructure (Terraform 1.7+)
+removed {
+  from = aws_s3_bucket.legacy
+  lifecycle {
+    destroy = false
+  }
+}
+```
+
 > **ON THE EXAM:** Three blocks, three verbs: rename, adopt, forget. Each has a CLI counterpart that does the same thing without a preview.
 
 ## 7. The Three Blocks, and Their CLI Equivalents
 
-| Block | The Command It Replaces | 
-| ----- | ----- | 
-| **`moved` (1.1)** | `terraform state mv` | 
-| **`import` (1.5)** | `terraform import` | 
-| **`removed, destroy = false` (1.7)** | `terraform state rm` | 
-| **`removed, destroy = true` (1.7)** | Deleting the resource block and applying | 
-| **No block for it** | `terraform state list`, `show`, `pull`, `push` | 
+| Block | The Command It Replaces |
+| ----- | ----- |
+| **`moved` (1.1)** | `terraform state mv` |
+| **`import` (1.5)** | `terraform import` |
+| **`removed, destroy = false` (1.7)** | `terraform state rm` |
+| **`removed, destroy = true` (1.7)** | Deleting the resource block and applying |
+| **No block for it** | `terraform state list`, `show`, `pull`, `push` |
+
+```bash
+# Imperative CLI equivalents (mutate state directly, no plan preview):
+terraform state mv aws_instance.old_name aws_instance.new_name
+terraform import aws_s3_bucket.existing my-existing-production-bucket
+terraform state rm aws_s3_bucket.legacy
+
+# Inspection commands (still required; no declarative block equivalents):
+terraform state list
+terraform state show aws_instance.new_name
+```
 
 > **ON THE EXAM:** The last row matters: inspection has no declarative equivalent, which is why the state commands are still needed. Module 18.
 
@@ -146,24 +205,43 @@ terraform plan -refresh-only -detailed-exitcode
 * Module 10's migration problem, solved: nine databases renamed rather than rebuilt.
 
 ```hcl
-# Resource rename
-moved {
-  from = aws_security_group.web_sg
-  to   = aws_security_group.frontend_sg
+# Example A: Renaming a resource and moving it into a child module
+resource "aws_vpc" "core" {
+  cidr_block = "10.0.0.0/16"
 }
 
-# Moving a resource into a module
 moved {
-  from = aws_s3_bucket.logs
-  to   = module.logging.aws_s3_bucket.logs
+  from = aws_vpc.main
+  to   = module.network.aws_vpc.core
 }
 
-# Converting count index [0] to for_each key ["primary"]
-moved {
-  from = aws_db_instance.app[0]
-  to   = aws_db_instance.app["primary"]
+# Example B: Refactoring from `count` (list index) to `for_each` (map/set key)
+resource "aws_db_instance" "this" {
+  for_each = toset(["orders", "billing"])
+  # ...
 }
 
+moved {
+  from = aws_db_instance.this[0]
+  to   = aws_db_instance.this["orders"]
+}
+
+moved {
+  from = aws_db_instance.this[1]
+  to   = aws_db_instance.this["billing"]
+}
+```
+
+```text
+# Plan output when using a moved block:
+  # aws_vpc.main has moved to module.network.aws_vpc.core
+    resource "aws_vpc" "core" {
+        id         = "vpc-0123456789abcdef0"
+        cidr_block = "10.0.0.0/16"
+        # (10 unchanged attributes hidden)
+    }
+
+Plan: 0 to add, 0 to change, 0 to destroy.
 ```
 
 > **ON THE EXAM:** This is the answer whenever a purely cosmetic refactor produces a destructive plan. The addresses changed, so tell Terraform they moved.
@@ -180,6 +258,16 @@ moved {
 
 * A `moved` block whose `from` address is already gone is simply a no-op.
 
+```hcl
+# Safe to leave in shared modules across multiple releases.
+# If a consumer's state already uses `aws_security_group.app_sg`,
+# Terraform simply ignores this block as a no-op.
+moved {
+  from = aws_security_group.web_sg
+  to   = aws_security_group.app_sg
+}
+```
+
 > **ON THE EXAM:** In a published module, keeping the `moved` block is the safe default. You have no visibility of who is still on the old version.
 
 ## 10. The `removed` Block
@@ -195,15 +283,36 @@ moved {
 * Applying it changes state, even though it reports no infrastructure actions.
 
 ```hcl
-# Remove a single resource from state without destroying the underlying object
+# Step 1: Delete the `resource "aws_s3_bucket" "handoff" { ... }` block from your .tf file.
+# Step 2: Add the `removed` block in its place:
 removed {
-  from = aws_s3_bucket.handed_over
+  from = aws_s3_bucket.handoff
 
   lifecycle {
     destroy = false
   }
 }
 
+# You can also target an entire module address:
+removed {
+  from = module.legacy_analytics
+
+  lifecycle {
+    destroy = false
+  }
+}
+```
+
+```text
+# Plan output for `destroy = false`:
+  # aws_s3_bucket.handoff will no longer be managed by Terraform, but will not be destroyed
+  # (destroy = false is set in the block lifecycle)
+  . resource "aws_s3_bucket" "handoff" {
+        id     = "company-handoff-bucket"
+        bucket = "company-handoff-bucket"
+    }
+
+Plan: 0 to add, 0 to change, 0 to destroy.
 ```
 
 > **ON THE EXAM:** A plan reporting zero to add, zero to change and zero to destroy is still a plan that changes state. Read the sentences, not just the summary.
@@ -221,37 +330,39 @@ removed {
 * The documented use for `false`: handing management to another tool or team.
 
 ```hcl
-# Remove from state and destroy the real object
+# INVALID: Missing `lifecycle` block causes `terraform validate` / `plan` to fail
+# removed {
+#   from = aws_instance.temp
+# }
+
+# VALID (Forget only): Leaves the real cloud resource untouched
 removed {
-  from = aws_instance.decommissioned
-
-  lifecycle {
-    destroy = true
-  }
-}
-
-# Remove from state and leave the real object untouched
-removed {
-  from = aws_instance.transferred
-
+  from = aws_instance.handed_over
   lifecycle {
     destroy = false
   }
 }
 
+# VALID (Forget and Delete): Destroys the real cloud resource and removes from state
+removed {
+  from = aws_instance.decommissioned
+  lifecycle {
+    destroy = true
+  }
+}
 ```
 
 > **ON THE EXAM:** Read the `destroy` argument before approving any plan containing a `removed` block. Nothing else in the block changes the outcome.
 
 ## 12. `moved` or `removed`?
 
-| `moved` | `removed` | 
-| ----- | ----- | 
-| **Same object, new address** | **Terraform stops managing it** | 
-| Terraform keeps managing it | The resource block must be deleted | 
-| State is updated, nothing is touched | State loses the binding | 
-| For renames and restructuring | For handing over, or splitting apart | 
-| Keep the block for a long time | Delete the block once it has propagated | 
+| `moved` | `removed` |
+| ----- | ----- |
+| **Same object, new address** | **Terraform stops managing it** |
+| Terraform keeps managing it | The resource block must be deleted |
+| State is updated, nothing is touched | State loses the binding |
+| For renames and restructuring | For handing over, or splitting apart |
+| Keep the block for a long time | Delete the block once it has propagated |
 
 * **The Tiebreaker:** `moved` keeps a binding and changes its name. `removed` deletes the binding. Only one of them can also delete infrastructure.
 
@@ -267,30 +378,50 @@ removed {
 
 * So the answer to ‘keep the object, stop managing it’ is a `removed` block, not a lifecycle rule.
 
+```hcl
+# BEFORE: Protected resource in configuration
+# resource "aws_rds_cluster" "production" {
+#   cluster_identifier = "prod-db"
+#   lifecycle {
+#     prevent_destroy = true
+#   }
+# }
+
+# AFTER: Delete the resource block above (which removes `prevent_destroy` too)
+# and replace it with a `removed` block to safely unmanage without destroying:
+removed {
+  from = aws_rds_cluster.production
+
+  lifecycle {
+    destroy = false
+  }
+}
+```
+
 > **ON THE EXAM:** Module 11 posed this problem and deferred the answer. This is it, and it did not exist before Terraform 1.7.
 
 ## 14. Blocks or State Commands?
 
-| The Blocks | The Commands | 
-| ----- | ----- | 
-| **In configuration** | **At the terminal** | 
-| Appear in the plan before applying | Mutate state immediately | 
-| Reviewed like any other change | No plan, no preview, no review | 
-| Repeatable across environments | Run once, on one person's machine | 
-| Available from 1.1, 1.5 and 1.7 | Still necessary in some situations | 
+| The Blocks | The Commands |
+| ----- | ----- |
+| **In configuration** | **At the terminal** |
+| Appear in the plan before applying | Mutate state immediately |
+| Reviewed like any other change | No plan, no preview, no review |
+| Repeatable across environments | Run once, on one person's machine |
+| Available from 1.1, 1.5 and 1.7 | Still necessary in some situations |
 
 * **The Tiebreaker:** Prefer the blocks. The commands remain the answer when you need to inspect state, or fix something the blocks cannot express.
 
 ## 15. Reading the Scenario
 
-| The Wording Says | It Is Pointing At | 
-| ----- | ----- | 
-| Somebody changed it in the console | Drift. Then decide: revert, adopt or codify | 
-| Record what happened, change nothing | `apply -refresh-only` | 
-| Detect manual changes nightly | `plan -refresh-only` with `-detailed-exitcode` | 
-| A rename produced a destroy plan | A `moved` block | 
-| Another team should own this now | A `removed` block with `destroy = false` | 
-| Zero to add, change and destroy, but state changed | A `removed` block. The summary counts infrastructure | 
+| The Wording Says | It Is Pointing At |
+| ----- | ----- |
+| Somebody changed it in the console | Drift. Then decide: revert, adopt or codify |
+| Record what happened, change nothing | `apply -refresh-only` |
+| Detect manual changes nightly | `plan -refresh-only` with `-detailed-exitcode` |
+| A rename produced a destroy plan | A `moved` block |
+| Another team should own this now | A `removed` block with `destroy = false` |
+| Zero to add, change and destroy, but state changed | A `removed` block. The summary counts infrastructure |
 
 > **ON THE EXAM:** Ask whether reality moved or you moved something. Drift is the first case; the refactoring blocks are the second.
 
@@ -325,6 +456,18 @@ The team wants to keep the larger storage and have Terraform manage it correctly
 
 * **D | A `removed` block:** Stops Terraform managing the database entirely, which throws away management to avoid editing one attribute.
 
+```bash
+# Step 1: Adopt the manual console change into Terraform state
+terraform apply -refresh-only
+
+# Step 2: Update the .tf configuration to match (codify)
+# e.g., change `allocated_storage = 50` to `allocated_storage = 100`
+
+# Step 3: Verify alignment
+terraform plan
+# Output: No changes. Your infrastructure matches the configuration.
+```
+
 > **THE SIGNAL:** Adopt and codify are two steps. Doing only the first leaves a change that the next routine apply will quietly undo.
 
 ### Worked Scenario 2 of 5
@@ -355,6 +498,17 @@ An engineer deletes the resource block and writes a `removed` block with the `fr
 * **C | `prevent_destroy`:** Module 11: it dies with the resource block, which has already been deleted. It also cannot survive to protect anything here.
 
 * **D | Keep the resource block:** Backwards. A `removed` block replaces the resource block; leaving both would be contradictory.
+
+```hcl
+# Complete, valid configuration after deleting `resource "aws_s3_bucket" "legacy"`:
+removed {
+  from = aws_s3_bucket.legacy
+
+  lifecycle {
+    destroy = false
+  }
+}
+```
 
 > **THE SIGNAL:** Terraform requiring the `lifecycle` block is a safety feature. It refuses to let you leave the destroy decision implicit.
 
@@ -387,6 +541,20 @@ They need the refactor to touch no infrastructure at all.
 
 * **D | `ignore_changes`:** Ignores attribute changes, not addresses. Instance identity is not an attribute, so there is nothing for it to ignore.
 
+```hcl
+# Map each numeric `count` index to its corresponding `for_each` string key:
+moved {
+  from = aws_db_instance.prod[0]
+  to   = aws_db_instance.prod["db-alpha"]
+}
+
+moved {
+  from = aws_db_instance.prod[1]
+  to   = aws_db_instance.prod["db-beta"]
+}
+# ... repeat for all 9 instances
+```
+
 > **THE SIGNAL:** `moved` blocks are per instance here, not per resource, because the change is to how instances are keyed.
 
 ### Worked Scenario 4 of 5
@@ -415,6 +583,14 @@ A pipeline runs `terraform plan -refresh-only` nightly against twelve configurat
 * **C | It reverts automatically:** Terraform never applies anything unprompted. Reverting drift requires somebody to run a normal apply and approve it.
 
 * **D | The exit code flag:** That flag only changes the process exit code. It has no effect on what the command does.
+
+```bash
+# Nightly CI job command:
+# - Read-only (`plan`)
+# - Ignores .tf code differences (`-refresh-only`)
+# - Signals drift via exit code 2 (`-detailed-exitcode`)
+terraform plan -refresh-only -detailed-exitcode
+```
 
 > **THE SIGNAL:** Two independent reasons this is safe. It is a `plan`, and it is `refresh-only`. Either alone would be sufficient.
 
@@ -446,6 +622,19 @@ A team that had been pinned to a much older version upgrades directly to the new
 * **C | Major version limit:** Invents a rule. A `moved` block is evaluated against whatever state exists, with no relationship to version numbering.
 
 * **D | Corrupt state:** The state is perfectly valid. It simply records the old address, which is exactly what the `moved` block existed to translate.
+
+```hcl
+# Inside the shared module (keep permanently so late upgraders never see a destroy plan):
+resource "aws_iam_role" "service_execution" {
+  name = var.role_name
+  # ...
+}
+
+moved {
+  from = aws_iam_role.lambda_exec
+  to   = aws_iam_role.service_execution
+}
+```
 
 > **THE SIGNAL:** In a published module you cannot know who is still behind. That uncertainty is the argument for keeping `moved` blocks permanently.
 
