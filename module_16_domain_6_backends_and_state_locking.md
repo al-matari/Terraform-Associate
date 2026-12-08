@@ -21,13 +21,20 @@
 * It remains correct for experiments, for learning, and for anything genuinely single-user.
 
 ```hcl
-# No backend block needed for default local backend
-resource "null_resource" "example" {}
+# Implicit default when no backend block is declared:
+terraform {
+  backend "local" {
+    path = "terraform.tfstate"
+  }
+}
 ```
 
 ```bash
-# Local state and backup files created in the working directory
-ls -la terraform.tfstate*
+# Files produced in the working directory during a local apply:
+ls -la
+# terraform.tfstate
+# terraform.tfstate.backup
+# .terraform.tfstate.lock.info   <-- present while an operation holds the lock
 ```
 
 > **ON THE EXAM:** Local state is still state. A question offering ‘no backend’ as an option is describing the `local` backend by another name.
@@ -46,14 +53,18 @@ ls -la terraform.tfstate*
 
 ```hcl
 terraform {
-  backend "local" {
-    path = "custom-state/terraform.tfstate"
+  required_version = ">= 1.10.0"
+
+  backend "s3" {
+    bucket = "my-company-tfstate"
+    key    = "network/prod/terraform.tfstate"
+    region = "eu-central-1"
   }
 }
 ```
 
 ```bash
-# Re-initialise whenever a backend block is added or modified
+# Required whenever you add, remove, or modify a backend block:
 terraform init
 ```
 
@@ -71,21 +82,23 @@ terraform init
 | **`http`** | A generic REST endpoint you implement yourself |
 
 ```hcl
-terraform {
-  backend "gcs" {
-    bucket = "my-tfstate-bucket"
-    prefix = "terraform/state/app"
-  }
-}
-```
+# Examples of other built-in backend blocks:
 
-```hcl
+# Azure Blob Storage
 terraform {
   backend "azurerm" {
     resource_group_name  = "tfstate-rg"
-    storage_account_name = "tfstatestorage"
+    storage_account_name = "tfstateprod001"
     container_name       = "tfstate"
     key                  = "prod.terraform.tfstate"
+  }
+}
+
+# Google Cloud Storage
+terraform {
+  backend "gcs" {
+    bucket = "my-company-tfstate-gcs"
+    prefix = "terraform/state"
   }
 }
 ```
@@ -105,18 +118,33 @@ terraform {
 * The supported answer is partial configuration, which is the next slide.
 
 ```hcl
-# Invalid: variables, locals, and data sources cannot be referenced in a backend block
-variable "state_bucket" {
+variable "env" {
   type = string
+}
+
+locals {
+  bucket_name = "my-company-tfstate-${var.env}"
 }
 
 terraform {
   backend "s3" {
-    bucket = var.state_bucket # Error: Variables may not be used here.
-    key    = "network/terraform.tfstate"
-    region = "us-east-1"
+    # INVALID: None of these are evaluated yet when the backend is initialised
+    bucket = local.bucket_name
+    key    = "${var.env}/terraform.tfstate"
+    region = "eu-central-1"
   }
 }
+```
+
+```text
+╷
+│ Error: Variables not allowed
+│
+│   on backend.tf line 12, in terraform:
+│   12:     key    = "${var.env}/terraform.tfstate"
+│
+│ Variables may not be used here.
+╵
 ```
 
 > **ON THE EXAM:** Attempting it produces a clear error saying variables may not be used here. Recognise the cause rather than the message.
@@ -134,24 +162,39 @@ terraform {
 * Terraform merges the values from all sources during `init`.
 
 ```hcl
-# Configuration with partial backend block
+# backend.tf (checked into version control — shared across all environments)
 terraform {
   backend "s3" {}
 }
 ```
 
 ```hcl
-# envs/prod.hcl
-bucket       = "acme-prod-tfstate"
-key          = "network/terraform.tfstate"
-region       = "us-east-1"
+# envs/dev.s3.tfbackend (or dev-backend.hcl)
+bucket       = "my-company-tfstate-dev"
+key          = "app/terraform.tfstate"
+region       = "eu-central-1"
 use_lockfile = true
+encrypt      = true
+```
+
+```hcl
+# envs/prod.s3.tfbackend (or prod-backend.hcl)
+bucket       = "my-company-tfstate-prod"
+key          = "app/terraform.tfstate"
+region       = "eu-central-1"
+use_lockfile = true
+encrypt      = true
 ```
 
 ```bash
-# Supply backend settings from a file or individual key=value flags at init
-terraform init -backend-config=envs/prod.hcl
-terraform init -backend-config="key=apps/billing/terraform.tfstate"
+# Initialise using a backend config file:
+terraform init -backend-config=envs/prod.s3.tfbackend
+
+# Or override/supply individual arguments via CLI flags:
+terraform init \
+  -backend-config="bucket=my-company-tfstate-prod" \
+  -backend-config="key=app/terraform.tfstate" \
+  -backend-config="region=eu-central-1"
 ```
 
 > **ON THE EXAM:** An empty `backend` block plus a per-environment settings file is the standard pattern. The block declares the type; the file supplies the details.
@@ -169,17 +212,17 @@ terraform init -backend-config="key=apps/billing/terraform.tfstate"
 * Better still: leave credential arguments completely unset and use the target system's own conventions.
 
 ```bash
-# Prefer environment variables / credential chain over putting secrets in config or CLI flags
-export AWS_ACCESS_KEY_ID="ASIA..."
-export AWS_SECRET_ACCESS_KEY="..."
-export AWS_SESSION_TOKEN="..."
+# ANTI-PATTERN: Secrets passed via CLI flags get written in plain text to
+# .terraform/terraform.tfstate AND into tfplan!
+terraform init -backend-config="access_key=AKIAIOSFODNN7EXAMPLE" -backend-config="secret_key=wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY"
+terraform plan -out=tfplan
 
-terraform init
-```
+# RECOMMENDED: Supply credentials via standard environment variables or IAM roles/OIDC:
+export AWS_ACCESS_KEY_ID="AKIAIOSFODNN7EXAMPLE"
+export AWS_SECRET_ACCESS_KEY="wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY"
+export AWS_DEFAULT_REGION="eu-central-1"
 
-```bash
-# Check local backend metadata file in working directory
-cat .terraform/terraform.tfstate
+terraform init -backend-config=envs/prod.s3.tfbackend
 ```
 
 > **ON THE EXAM:** Module 5 said plan files are sensitive artefacts. This is a second reason why, and it is one people rarely think about.
@@ -197,9 +240,12 @@ cat .terraform/terraform.tfstate
 * Module 5's staleness point again, from a different direction.
 
 ```bash
-# Create a saved plan file and apply it using its embedded backend configuration
-terraform plan -out=tfplan
-terraform apply tfplan
+# Step 1: Plan captures the active backend config + state lineage inside prod.tfplan
+terraform plan -out=prod.tfplan
+
+# Even if someone switches backend files locally before applying,
+# prod.tfplan still targets the backend embedded inside prod.tfplan:
+terraform apply "prod.tfplan"
 ```
 
 > **ON THE EXAM:** The plan file is more self-contained than people expect. It carries configuration, values, and where the state lives.
@@ -216,9 +262,25 @@ terraform apply tfplan
 
 * Locking is not the same as access control. It prevents collisions, not unauthorised changes.
 
-```bash
-# Write operations automatically acquire a state lock
-terraform apply
+```text
+╷
+│ Error: Error acquiring the state lock
+│
+│ Error message: operationType: OperationTypeApply
+│ Lock Info:
+│   ID:        8f3c2a1b-4d5e-6f7a-8b9c-0d1e2f3a4b5c
+│   Path:      my-company-tfstate-prod/app/terraform.tfstate
+│   Operation: OperationTypeApply
+│   Who:       alice@workstation
+│   Version:   1.11.0
+│   Created:   2026-12-08 00:42:15.123456 +0000 UTC
+│   Info:      
+│
+│ Terraform acquires a state lock to protect the state from being written
+│ by multiple users at the same time. Please resolve the issue above and try
+│ again. For most commands, you can disable locking with the "-lock=false"
+│ flag, but this is not recommended.
+╵
 ```
 
 > **ON THE EXAM:** Locking happens by default where supported. A question describing a lock being ‘enabled’ is usually describing choosing a backend that supports it.
@@ -236,14 +298,17 @@ terraform apply
 * Never force-unlock a lock held by a running operation. That is how you get two writers and a corrupted state.
 
 ```bash
-# Wait up to 5 minutes for an existing lock to clear
+# Wait up to 5 minutes for an active lock to clear (useful in CI/CD pipelines):
 terraform apply -lock-timeout=5m
 
-# Recover an abandoned lock using the lock ID reported by Terraform
-terraform force-unlock 12345678-1234-1234-1234-123456789abc
+# Disable locking (dangerous — avoid on shared state):
+terraform plan -lock=false
 
-# Non-interactive force-unlock in automated recovery
-terraform force-unlock -force 12345678-1234-1234-1234-123456789abc
+# Recover from a crashed/abandoned run using the exact Lock ID from the error output:
+terraform force-unlock 8f3c2a1b-4d5e-6f7a-8b9c-0d1e2f3a4b5c
+
+# Skip interactive confirmation prompt when force-unlocking:
+terraform force-unlock -force 8f3c2a1b-4d5e-6f7a-8b9c-0d1e2f3a4b5c
 ```
 
 > **ON THE EXAM:** `force-unlock` is a recovery tool for an abandoned lock. If somebody's apply is still running, the lock is doing its job.
@@ -261,26 +326,23 @@ terraform force-unlock -force 12345678-1234-1234-1234-123456789abc
 * Both can be configured together during migration, so you are not forced to switch in one step.
 
 ```hcl
-# Current S3 native locking pattern
+# OLD / DEPRECATED PATTERN (still seen in legacy guides):
 terraform {
   backend "s3" {
-    bucket       = "acme-tfstate-bucket"
-    key          = "core/terraform.tfstate"
-    region       = "us-east-1"
-    use_lockfile = true
+    bucket         = "my-company-tfstate-prod"
+    key            = "app/terraform.tfstate"
+    region         = "eu-central-1"
+    dynamodb_table = "terraform-state-locks" # Deprecated
   }
 }
-```
 
-```hcl
-# Transitional configuration while migrating away from DynamoDB locking
+# CURRENT PATTERN (S3 native locking — writes app/terraform.tfstate.tflock):
 terraform {
   backend "s3" {
-    bucket         = "acme-tfstate-bucket"
-    key            = "core/terraform.tfstate"
-    region         = "us-east-1"
-    use_lockfile   = true
-    dynamodb_table = "legacy-tfstate-locks" # Deprecated
+    bucket       = "my-company-tfstate-prod"
+    key          = "app/terraform.tfstate"
+    region       = "eu-central-1"
+    use_lockfile = true
   }
 }
 ```
@@ -302,20 +364,13 @@ terraform {
 ```hcl
 terraform {
   backend "s3" {
-    bucket       = "acme-prod-tfstate"
-    key          = "services/payments/terraform.tfstate"
-    region       = "us-east-1"
+    bucket       = "my-company-tfstate-prod"
+    key          = "payments-service/prod/terraform.tfstate"
+    region       = "eu-central-1"
     encrypt      = true
     use_lockfile = true
   }
 }
-```
-
-```bash
-# Enable bucket versioning via AWS CLI
-aws s3api put-bucket-versioning \
-  --bucket acme-prod-tfstate \
-  --versioning-configuration Status=Enabled
 ```
 
 > **ON THE EXAM:** Versioning, encryption and access control are all still required. Native locking replaced one component, not the whole design.
@@ -335,12 +390,13 @@ aws s3api put-bucket-versioning \
 ```hcl
 terraform {
   cloud {
-    organization = "acme-corp"
+    organization = "my-company-org"
 
     workspaces {
-      name = "network-prod"
+      name = "payments-service-prod"
     }
   }
+  # Adding a backend { ... } block here is a syntax/validation error.
 }
 ```
 
@@ -356,17 +412,15 @@ terraform {
 | The normal answer when moving backends | For when the new backend already has the state |
 | Your resources stay managed | Or when the old one was wrong from the start |
 
-* **The Tiebreaker:** Choosing `-reconfigure` when you meant `-migrate-state` leaves the new backend empty, and Terraform will plan to create everything.
-
 ```bash
-# Copy existing state to the newly configured backend
+# Move existing state from the old backend (e.g. local) to the new backend (e.g. s3):
 terraform init -migrate-state
 
-# Re-initialise against a new backend without copying existing state
+# Point to the new backend without copying state from the old backend:
 terraform init -reconfigure
 ```
 
-> **ON THE EXAM:** Choosing `-reconfigure` when you meant `-migrate-state` leaves the new backend empty, and Terraform will plan to create everything.
+* **The Tiebreaker:** Choosing `-reconfigure` when you meant `-migrate-state` leaves the new backend empty, and Terraform will plan to create everything.
 
 ## 14. Before You Migrate Anything
 
@@ -381,11 +435,14 @@ terraform init -reconfigure
 * Which argues for doing backend migrations by hand, deliberately.
 
 ```bash
-# Pull a manual backup copy of current state before migrating
-terraform state pull > state-backup-$(date +%F).tfstate
+# 1. Pull a manual backup of the current state before touching backend settings:
+terraform state pull > pre-migration-backup.tfstate
 
-# Migrate state with interactive prompt
+# 2. Update the backend block, then migrate interactively (recommended):
 terraform init -migrate-state
+
+# Note: In CI/CD, -input=false auto-approves the migration prompt without asking:
+terraform init -migrate-state -input=false
 ```
 
 > **ON THE EXAM:** Backing up state before migrating is documented advice, not caution for its own sake. State is the one artefact with no source.
